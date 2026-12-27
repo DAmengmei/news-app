@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import time
@@ -85,12 +86,18 @@ class IngestionService:
         self.extractor = ContentExtractor()
         self.clock = clock
         self.timeout_s = timeout_s
+        self._last_request_at: dict[str, float] = {}
 
     async def aclose(self) -> None:
         if self._owns_http:
             await self.http.aclose()
 
-    async def run_due_sources(self, *, now: datetime | None = None) -> list[FetchResult]:
+    async def run_due_sources(
+        self,
+        *,
+        now: datetime | None = None,
+        max_items: int | None = None,
+    ) -> list[FetchResult]:
         """处理所有到期且启用采集的来源；单个来源失败不影响其他来源。"""
         moment = now or self.clock()
         async with self.session_factory() as session:
@@ -116,7 +123,11 @@ class IngestionService:
         results: list[FetchResult] = []
         for source_id in source_ids:
             try:
-                result = await self.run_source_fetch(source_id, now=moment)
+                result = await self.run_source_fetch(
+                    source_id,
+                    now=moment,
+                    max_items=max_items,
+                )
             except Exception as exc:  # noqa: BLE001 - 隔离单来源故障
                 logger.warning("source %s fetch crashed: %s", source_id, type(exc).__name__)
                 result = FetchResult(
@@ -133,6 +144,7 @@ class IngestionService:
         source_id: int,
         *,
         now: datetime | None = None,
+        max_items: int | None = None,
     ) -> FetchResult:
         moment = now or self.clock()
         async with self.session_factory() as session:
@@ -180,6 +192,7 @@ class IngestionService:
 
         started = time.perf_counter()
         try:
+            await self._wait_for_crawl_delay(list_url)
             response = await self.http.safe_get(
                 list_url,
                 [base_domain],
@@ -251,7 +264,7 @@ class IngestionService:
                 error=f"http_{response.status_code}",
             )
         try:
-            items = adapter.parse_list(response, source)
+            parsed_items = adapter.parse_list(response, source)
         except Exception as exc:  # noqa: BLE001 - 适配器解析失败要落日志而不是崩溃
             await self._record_list_failure(
                 source_id,
@@ -267,20 +280,26 @@ class IngestionService:
                 list_http_status=response.status_code,
                 error=f"parse_error:{exc}",
             )
+        discovered = len(parsed_items)
+        items = (
+            parsed_items
+            if max_items is None
+            else parsed_items[: max(0, max_items)]
+        )
 
         await self._record_list_success(
             source_id,
             moment,
             latency_ms=latency_ms,
             http_status=response.status_code,
-            discovered=len(items),
+            discovered=discovered,
             interval_min=interval_min,
         )
         result = FetchResult(
             source_id=source_id,
             source_code=source_code,
             status="ok",
-            discovered=len(items),
+            discovered=discovered,
             list_http_status=response.status_code,
         )
         stop_reason: str | None = None
@@ -316,6 +335,32 @@ class IngestionService:
                     result.status = stop_status
                     result.error = item_stop_reason
         return result
+
+    async def _wait_for_crawl_delay(self, url: str) -> None:
+        """在每次内容请求前按 robots.txt 的 Crawl-delay 控制同主机请求节奏。
+
+        RobotsGuard 首次拉取 robots.txt 时暂以此刻作为请求起点，随后等待完整
+        Crawl-delay 再发出首个内容请求；之后每次请求都从上一次请求起点计时。
+        """
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower().rstrip(".")
+        if not host:
+            return
+        path = parts.path or "/"
+        policy_before = self.robots.get_policy(host)
+        allowed = await self.robots.can_fetch(host, path, self.http.user_agent)
+        if not allowed:
+            raise RobotsDisallowedError(f"robots_disallowed:{host}{path}", url=url)
+        if policy_before is None:
+            self._last_request_at[host] = time.monotonic()
+        delay = await self.robots.crawl_delay(host, self.http.user_agent)
+        if delay and delay > 0:
+            previous = self._last_request_at.get(host)
+            if previous is not None:
+                remaining = delay - (time.monotonic() - previous)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+        self._last_request_at[host] = time.monotonic()
 
     async def _process_item(
         self,
@@ -365,6 +410,9 @@ class IngestionService:
                 )
             else:
                 status, reason, blocks_out = "failed", "empty_content", []
+            result_display_status = (
+                "unavailable" if status == "failed" else permission.display_status
+            )
             raw_id = await self._save_raw_item(
                 source.id,
                 item,
@@ -379,7 +427,7 @@ class IngestionService:
                     ingest_status=status,
                     skip_reason=reason,
                     blocks=blocks_out,
-                    display_status=permission.display_status,
+                    display_status=result_display_status,
                     third_party_exception=third_party,
                 ),
                 None,
@@ -461,6 +509,7 @@ class IngestionService:
         raw_url_hash = hash_raw_url(item.resolved_url)
         started = time.perf_counter()
         try:
+            await self._wait_for_crawl_delay(item.url)
             body_response = await self.http.safe_get(
                 item.url,
                 [source.base_domain],
@@ -698,7 +747,7 @@ class IngestionService:
                     ingest_status="failed",
                     skip_reason="empty_content",
                     blocks=[],
-                    display_status=permission.display_status,
+                    display_status="unavailable",
                 ),
                 None,
                 None,

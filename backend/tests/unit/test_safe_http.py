@@ -26,7 +26,7 @@ async def _mixed_resolver(host: str) -> list[str]:
     return ["93.184.216.34"] if host == "allowed.test" else ["10.0.0.9"]
 
 
-def _build(handler, *, resolver=_public_resolver):
+def _build(handler, *, resolver=_public_resolver, **client_kwargs):
     requests: list[str] = []
 
     def wrapped(request: httpx.Request) -> httpx.Response:
@@ -37,7 +37,7 @@ def _build(handler, *, resolver=_public_resolver):
         transport=httpx.MockTransport(wrapped),
         follow_redirects=False,
     )
-    return SafeHttpClient(client=inner, resolver=resolver), requests, inner
+    return SafeHttpClient(client=inner, resolver=resolver, **client_kwargs), requests, inner
 
 
 def test_ip_classification_blocks_private_and_reserved_ranges() -> None:
@@ -229,3 +229,53 @@ async def test_response_body_size_limit_is_enforced() -> None:
     finally:
         await inner.aclose()
     assert len(requests) == 1
+
+
+async def _desktop_proxy_resolver(host: str) -> list[str]:
+    return ["198.18.2.117", "2001:2::25b"]
+
+
+async def test_desktop_egress_proxy_requires_explicit_opt_in_and_listed_domain() -> None:
+    handler = lambda request: httpx.Response(200, text="ok")
+    # 默认严格策略：特殊地址段与非公网地址一律拒绝，且不发出请求。
+    default_client, default_requests, default_inner = _build(
+        handler, resolver=_desktop_proxy_resolver
+    )
+    try:
+        with pytest.raises(BlockedRequestError):
+            await default_client.safe_get("https://allowed.test/feed.xml", ["allowed.test"])
+    finally:
+        await default_inner.aclose()
+    assert default_requests == []
+
+    # 显式 opt-in 且域名在批准列表时才放行 Docker Desktop 出口代理地址段。
+    opted_client, opted_requests, opted_inner = _build(
+        handler,
+        resolver=_desktop_proxy_resolver,
+        allow_desktop_egress_proxy=True,
+        egress_proxy_allowed_domains=["allowed.test"],
+    )
+    try:
+        response = await opted_client.safe_get(
+            "https://allowed.test/feed.xml", ["allowed.test"]
+        )
+        assert response.status_code == 200
+        with pytest.raises(BlockedRequestError):
+            await opted_client.safe_get("https://other.test/feed.xml", ["other.test"])
+    finally:
+        await opted_inner.aclose()
+    assert opted_requests == ["https://allowed.test/feed.xml"]
+
+    # 即使 opt-in，也不能放行私网地址或未列出的域名。
+    private_client, private_requests, private_inner = _build(
+        handler,
+        resolver=_private_resolver,
+        allow_desktop_egress_proxy=True,
+        egress_proxy_allowed_domains=["allowed.test"],
+    )
+    try:
+        with pytest.raises(BlockedRequestError):
+            await private_client.safe_get("https://allowed.test/feed.xml", ["allowed.test"])
+    finally:
+        await private_inner.aclose()
+    assert private_requests == []

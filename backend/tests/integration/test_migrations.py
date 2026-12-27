@@ -61,6 +61,13 @@ CORE_SOURCE_CODES = {
     "ecb_press_rss",
 }
 
+APPROVED_SOURCE_CODES = {
+    "fed_press_rss",
+    "ec_press_rss",
+    "cna",
+    "china_news_service",
+}
+
 
 async def _fetch_all(database_url: str, sql: str) -> list:
     engine = create_async_engine(database_url, poolclass=NullPool)
@@ -82,7 +89,7 @@ def test_models_register_exact_design_tables_and_single_migration_head() -> None
     config = Config(str(BACKEND_DIR / "alembic.ini"))
     config.set_main_option("script_location", str(BACKEND_DIR / "migrations"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["0006_source_quota_day"]
+    assert script.get_heads() == ["0007_approved_pilot_sources"]
 
 
 async def test_upgrade_downgrade_upgrade_in_disposable_test_database(
@@ -99,7 +106,7 @@ async def test_upgrade_downgrade_upgrade_in_disposable_test_database(
     assert DESIGN_TABLES.issubset(actual_tables)
     assert await _fetch_scalar(
         isolated_test_database_url, "SELECT version_num FROM alembic_version"
-    ) == "0006_source_quota_day"
+    ) == "0007_approved_pilot_sources"
     extensions = {
         row[0]
         for row in await _fetch_all(
@@ -128,24 +135,40 @@ async def test_upgrade_downgrade_upgrade_in_disposable_test_database(
         "allow_images, allow_offline_cache, allow_public_url_share, allow_summary_share "
         "FROM sources",
     )
-    assert len(source_rows) >= 6
+    assert len(source_rows) >= 10
     source_codes = {row.code for row in source_rows}
     assert CORE_SOURCE_CODES.issubset(source_codes)
-    assert all(row.status == "disabled" for row in source_rows)
-    assert all(row.allow_fetch is False for row in source_rows)
-    assert all(row.allow_summary is False for row in source_rows)
-    assert all(row.allow_distribution is False for row in source_rows)
-    assert all(row.display_mode == "restricted" for row in source_rows)
-    assert all(row.allow_images is False for row in source_rows)
-    assert all(row.allow_offline_cache is False for row in source_rows)
-    assert all(row.allow_public_url_share is False for row in source_rows)
-    assert all(row.allow_summary_share is False for row in source_rows)
+    assert APPROVED_SOURCE_CODES.issubset(source_codes)
+    approved_rows = [row for row in source_rows if row.code in APPROVED_SOURCE_CODES]
+    template_rows = [row for row in source_rows if row.code not in APPROVED_SOURCE_CODES]
+    assert len(approved_rows) == 4
+    # 未获负责人批准的模板（含 6 个核心模板与其余候选）必须继续保持禁用与权限关闭。
+    assert all(row.status == "disabled" for row in template_rows)
+    assert all(row.allow_fetch is False for row in template_rows)
+    assert all(row.allow_summary is False for row in template_rows)
+    assert all(row.allow_distribution is False for row in template_rows)
+    assert all(row.display_mode == "restricted" for row in template_rows)
+    assert all(row.allow_images is False for row in template_rows)
+    assert all(row.allow_offline_cache is False for row in template_rows)
+    assert all(row.allow_public_url_share is False for row in template_rows)
+    assert all(row.allow_summary_share is False for row in template_rows)
+    # 2026-12-27 负责人批准真实联调的四个来源（权限矩阵见 approvals.md）。
+    for row in approved_rows:
+        assert row.status == "active"
+        assert row.allow_fetch is True
+        assert row.allow_summary is True
+        assert row.allow_distribution is True
+        assert row.display_mode == "full"
+        assert row.allow_images is False
+        assert row.allow_offline_cache is False
+        assert row.allow_public_url_share is False
+        assert row.allow_summary_share is False
     assert (
         await _fetch_scalar(
             isolated_test_database_url,
             "SELECT count(*) FROM sources WHERE status = 'active'",
         )
-        == 0
+        == 4
     )
 
     # 2) 完整降级到 base：这是可丢弃的测试库；先清空其他测试可能留下的业务数据，
@@ -190,8 +213,8 @@ async def test_upgrade_downgrade_upgrade_in_disposable_test_database(
             isolated_test_database_url,
             "SELECT count(*) FROM sources WHERE status = 'active'",
         )
-        == 0
+        == 4
     )
     assert await _fetch_scalar(
         isolated_test_database_url, "SELECT version_num FROM alembic_version"
-    ) == "0006_source_quota_day"
+    ) == "0007_approved_pilot_sources"

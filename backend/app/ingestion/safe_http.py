@@ -24,6 +24,12 @@ MAX_REDIRECTS = 3
 DEFAULT_TIMEOUT_SECONDS = 15.0
 DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+# Docker Desktop 在部分 Windows 开发环境中把外部域名解析到其本地出口代理地址。
+# 这两个地址段仅在显式 opt-in 的开发联调模式下、且仅对明确列出的域名放行。
+PILOT_EGRESS_PROXY_NETWORKS = (
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("2001:2::/48"),
+)
 
 Resolver = Callable[[str], Awaitable[Sequence[str]]]
 
@@ -103,6 +109,17 @@ def is_public_ip(address: str) -> bool:
     return bool(ip.is_global)
 
 
+def is_pilot_egress_proxy_ip(address: str) -> bool:
+    """仅返回 Docker Desktop 出口代理使用的特殊地址段；默认策略绝不使用。"""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip in network for network in PILOT_EGRESS_PROXY_NETWORKS)
+
+
 def host_allowed(host: str, allowed_domains: Sequence[str]) -> bool:
     normalized = host.strip().rstrip(".").lower()
     if not normalized:
@@ -164,6 +181,8 @@ class SafeHttpClient:
         max_redirects: int = MAX_REDIRECTS,
         max_bytes: int = DEFAULT_MAX_BYTES,
         user_agent: str = DEFAULT_USER_AGENT,
+        allow_desktop_egress_proxy: bool = False,
+        egress_proxy_allowed_domains: Sequence[str] = (),
     ) -> None:
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
@@ -175,6 +194,9 @@ class SafeHttpClient:
         self.max_redirects = max_redirects
         self.max_bytes = max_bytes
         self.user_agent = user_agent
+        # 仅真实联调脚本在负责人批准后显式开启；默认严格拒绝特殊地址段。
+        self.allow_desktop_egress_proxy = allow_desktop_egress_proxy
+        self.egress_proxy_allowed_domains = tuple(egress_proxy_allowed_domains)
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -228,7 +250,9 @@ class SafeHttpClient:
         else:
             is_literal_ip = True
         if is_literal_ip:
-            addresses = [host]
+            if not is_public_ip(host):
+                raise BlockedRequestError(f"non_public_ip_blocked:{host}")
+            return
         else:
             try:
                 addresses = list(await self.resolver(host))
@@ -236,9 +260,16 @@ class SafeHttpClient:
                 raise BlockedRequestError(f"dns_resolution_failed:{host}") from exc
         if not addresses:
             raise BlockedRequestError(f"dns_resolution_empty:{host}")
+        proxy_exception_applies = (
+            self.allow_desktop_egress_proxy
+            and host_allowed(host, self.egress_proxy_allowed_domains)
+        )
         for address in addresses:
-            if not is_public_ip(address):
-                raise BlockedRequestError(f"non_public_ip_blocked:{host}")
+            if is_public_ip(address):
+                continue
+            if proxy_exception_applies and is_pilot_egress_proxy_ip(address):
+                continue
+            raise BlockedRequestError(f"non_public_ip_blocked:{host}")
 
     async def safe_get(
         self,

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -28,6 +28,12 @@ from app.ingestion.source_policy import (
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 FIXTURES = BACKEND_DIR / "tests" / "fixtures" / "sources"
+APPROVED_SOURCE_CODES = (
+    "fed_press_rss",
+    "ec_press_rss",
+    "cna",
+    "china_news_service",
+)
 
 
 async def _public_resolver(host: str) -> list[str]:
@@ -38,6 +44,17 @@ async def _public_resolver(host: str) -> list[str]:
 async def session_factory(isolated_test_database_url: str):
     engine = create_async_engine(isolated_test_database_url, poolclass=NullPool)
     factory = async_sessionmaker(engine, expire_on_commit=False)
+    # 测试只处理自建的 fixture_* 来源：把负责人批准的四个真实来源的到期时间推后，
+    # 避免 run_due_sources 在测试中选中它们（真实联调由受控 CLI 单独执行）。
+    async with factory() as session:
+        async with session.begin():
+            await session.execute(
+                update(Source)
+                .where(Source.code.in_(APPROVED_SOURCE_CODES))
+                .values(
+                    next_fetch_at=datetime.now(timezone.utc) + timedelta(days=1)
+                )
+            )
     try:
         yield factory
     finally:
@@ -458,6 +475,103 @@ async def test_rate_limited_source_paused_other_source_continues_and_cached_arti
                         text("DELETE FROM events WHERE id = :id"),
                         {"id": cached_event_id},
                     )
+
+
+async def test_max_items_limits_processed_items_but_keeps_discovered_count(
+    session_factory,
+) -> None:
+    source_id = await _create_source(
+        session_factory,
+        allowed_paths=["/feed.xml", "/articles/"],
+    )
+    service, inner, log = _make_service(
+        session_factory,
+        {
+            "/feed.xml": (200, _fixture_bytes("synthetic_feed.xml"), "application/rss+xml"),
+            "/articles/full.html": (200, _fixture_text("full.html"), "text/html; charset=utf-8"),
+            "/articles/third_party.html": (
+                200,
+                _fixture_text("third_party.html"),
+                "text/html; charset=utf-8",
+            ),
+        },
+    )
+    try:
+        result = await service.run_source_fetch(source_id, max_items=1)
+    finally:
+        await inner.aclose()
+    assert result.status == "ok"
+    assert result.discovered == 2
+    assert len(result.items) == 1
+    assert result.processed == 1
+    assert result.skipped == 0
+    assert result.failed == 0
+    assert not any(url.endswith("/articles/third_party.html") for url in log)
+    async with session_factory() as session:
+        raw = (
+            await session.execute(
+                select(RawItem).where(RawItem.source_id == source_id)
+            )
+        ).scalars().all()
+        assert len(raw) == 1
+        ledger = (await session.execute(select(OpsCostLedger))).scalars().all()
+        assert len(ledger) == 1
+
+
+async def test_empty_extraction_is_failed_unavailable_and_not_stored_as_body(
+    session_factory,
+) -> None:
+    source_id = await _create_source(session_factory)
+    feed = (
+        '<?xml version="1.0"?><rss version="2.0"><channel>'
+        "<title>Empty body</title>"
+        "<item><title>合成空正文</title>"
+        "<link>https://fixtures.example.test/articles/empty.html</link>"
+        "<guid>fixture-empty-0001</guid>"
+        "<pubDate>Sun, 27 Dec 2026 10:15:00 GMT</pubDate></item>"
+        "</channel></rss>"
+    )
+    service, inner, log = _make_service(
+        session_factory,
+        {
+            "/feed.xml": (200, feed, "application/rss+xml"),
+            "/articles/empty.html": (
+                200,
+                "<html><body><script>var x = 'no body';</script><div></div></body></html>",
+                "text/html; charset=utf-8",
+            ),
+        },
+    )
+    try:
+        result = await service.run_source_fetch(source_id)
+    finally:
+        await inner.aclose()
+    assert result.status == "ok"
+    assert result.discovered == 1
+    assert result.processed == 0
+    assert result.failed == 1
+    item = result.items[0]
+    assert item.ingest_status == "failed"
+    assert item.skip_reason == "empty_content"
+    assert item.display_status == "unavailable"
+    assert item.blocks == []
+    async with session_factory() as session:
+        raw = (
+            await session.execute(
+                select(RawItem).where(RawItem.source_id == source_id)
+            )
+        ).scalars().all()
+        assert len(raw) == 1 and raw[0].ingest_status == "failed"
+        events = (
+            await session.execute(
+                select(SourceHealthLog.event_type).where(
+                    SourceHealthLog.source_id == source_id
+                )
+            )
+        ).scalars().all()
+        assert sorted(events) == ["article_load_fail", "fetch_list_ok"]
+        ledger = (await session.execute(select(OpsCostLedger))).scalars().all()
+        assert len(ledger) == 1 and ledger[0].cost_category == "fetch_body_req"
 
 
 async def test_robots_disallow_pauses_policy_and_never_requests_target(
