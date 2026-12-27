@@ -17,6 +17,11 @@ from app.db.models.content import RawItem, Source
 from app.ingestion.adapters import build_adapter
 from app.ingestion.adapters.base import BaseAdapter
 from app.ingestion.adapters.web_extractor import ContentExtractor
+from app.ingestion.dedup_cluster import (
+    DedupClusterService,
+    ExtractedArticle,
+    infer_original_lang,
+)
 from app.ingestion.models import FetchResult, IngestedItem, ListItem
 from app.ingestion.robots_guard import RobotsGuard
 from app.ingestion.safe_http import (
@@ -34,6 +39,11 @@ from app.ingestion.source_policy import (
     record_source_health,
     resolve_content_permission,
     utcnow,
+)
+from app.ingestion.timestamp_resolver import (
+    TimestampResolver,
+    build_raw_metadata,
+    extract_page_metadata,
 )
 
 logger = logging.getLogger("jw.ingestion")
@@ -84,6 +94,8 @@ class IngestionService:
         self.robots = robots_guard or RobotsGuard(self.http)
         self.adapters = dict(adapters or {})
         self.extractor = ContentExtractor()
+        self.timestamps = TimestampResolver()
+        self.dedup = DedupClusterService(session_factory)
         self.clock = clock
         self.timeout_s = timeout_s
         self._last_request_at: dict[str, float] = {}
@@ -324,7 +336,13 @@ class IngestionService:
             result.items.append(ingested)
             if ingested.ingest_status == "processed":
                 result.processed += 1
-            elif ingested.ingest_status == "skipped_license":
+            elif ingested.ingest_status == "dedup_merged":
+                result.merged += 1
+            elif ingested.ingest_status in {
+                "skipped_license",
+                "skipped_timestamp",
+                "skipped_region",
+            }:
                 result.skipped += 1
             else:
                 result.failed += 1
@@ -401,7 +419,17 @@ class IngestionService:
                     [],
                 )
             elif permission.can_store_full_text and blocks:
-                status, reason, blocks_out = "processed", None, self._index_blocks(blocks)
+                return (
+                    await self._finalize_processed(
+                        source,
+                        item,
+                        self._index_blocks(blocks),
+                        now,
+                        page=None,
+                    ),
+                    None,
+                    None,
+                )
             elif blocks:
                 status, reason, blocks_out = (
                     "skipped_license",
@@ -795,24 +823,143 @@ class IngestionService:
             ref_id=raw_url_hash,
             charge=True,
         )
+        ingested = await self._finalize_processed(
+            source,
+            item,
+            blocks,
+            now,
+            page=extract_page_metadata(body_response.text),
+        )
+        return ingested, None, None
+
+    async def _finalize_processed(
+        self,
+        source: Source,
+        item: ListItem,
+        blocks: list[dict],
+        now: datetime,
+        *,
+        page,
+    ) -> IngestedItem:
+        """解析四时间戳、筛选地域并持久化事件/报道/正文版本（M1-04）。"""
+        raw_meta = build_raw_metadata(
+            feed_published_at=item.published_at,
+            feed_raw=item.raw_published_str,
+            source_default_timezone=source.default_timezone,
+            page=page,
+            metadata=item.metadata,
+        )
+        resolution = await self.timestamps.resolve(raw_meta, source, now)
+        if not resolution.ok:
+            reason = f"timestamp:{resolution.reason}"[:160]
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="skipped_timestamp",
+                skip_reason=reason,
+                now=now,
+            )
+            return self._make_ingested(
+                raw_id,
+                item,
+                ingest_status="skipped_timestamp",
+                skip_reason=reason,
+                blocks=[],
+                display_status="unavailable",
+            )
+        heading = next(
+            (
+                str(block.get("text") or "").strip()
+                for block in blocks
+                if block.get("type") == "heading" and block.get("text")
+            ),
+            "",
+        )
+        title = (item.title or raw_meta.headline or heading or "(untitled)").strip()
+        license_snapshot = {
+            "source_code": source.code,
+            "source_name": source.name,
+            "display_mode": source.display_mode,
+            "allow_fetch": bool(source.allow_fetch),
+            "allow_summary": bool(source.allow_summary),
+            "allow_distribution": bool(source.allow_distribution),
+            "allow_images": bool(source.allow_images),
+            "allow_offline_cache": bool(source.allow_offline_cache),
+            "allow_public_url_share": bool(source.allow_public_url_share),
+            "allow_summary_share": bool(source.allow_summary_share),
+            "cache_ttl_hours": int(source.cache_ttl_hours or 24),
+            "captured_at": now.astimezone(timezone.utc).isoformat(),
+            "third_party_exception": False,
+        }
+        extracted = ExtractedArticle(
+            source_id=int(source.id),
+            source_name=source.name,
+            source_code=source.code,
+            canonical_url=item.resolved_url,
+            title=title,
+            blocks=blocks,
+            original_lang=infer_original_lang(title, item.metadata),
+            published_at=resolution.published_at,
+            fetched_at=now,
+            occurred_at=resolution.occurred_at,
+            published_precision=resolution.published_precision or "second",
+            published_tz_offset=resolution.published_tz_offset,
+            source_modified_at=resolution.source_modified_at,
+            source_item_id=item.source_item_id,
+            author=raw_meta.author,
+            display_status="full",
+            statement_kind=item.metadata.get("statement_kind") or None,
+            external_event_key=item.metadata.get("external_event_key"),
+            competition_year=(
+                item.metadata.get("competition_year")
+                if isinstance(item.metadata.get("competition_year"), int)
+                else None
+            ),
+            origin_name=item.origin_name,
+            metadata=dict(item.metadata),
+            license_snapshot=license_snapshot,
+            page_location=page.location if page is not None else None,
+            page_impact_locations=(
+                list(page.impact_locations) if page is not None else []
+            ),
+        )
+        outcome = await self.dedup.ingest_article(extracted)
+        if outcome.raw_status == "skipped_region":
+            reason = (outcome.skip_reason or "region:no_target_location")[:160]
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="skipped_region",
+                skip_reason=reason,
+                now=now,
+            )
+            return self._make_ingested(
+                raw_id,
+                item,
+                ingest_status="skipped_region",
+                skip_reason=reason,
+                blocks=[],
+                display_status="unavailable",
+            )
         raw_id = await self._save_raw_item(
             source.id,
             item,
-            ingest_status="processed",
+            ingest_status=outcome.raw_status,
             skip_reason=None,
             now=now,
+            article_id=outcome.article_id,
         )
-        return (
-            self._make_ingested(
-                raw_id,
-                item,
-                ingest_status="processed",
-                skip_reason=None,
-                blocks=blocks,
-                display_status="full",
-            ),
-            None,
-            None,
+        return self._make_ingested(
+            raw_id,
+            item,
+            ingest_status=outcome.raw_status,
+            skip_reason=None,
+            blocks=blocks,
+            display_status="full",
+            article_id=outcome.article_id,
+            event_id=outcome.event_id,
+            pending_progress=outcome.pending_progress,
+            region=outcome.region,
         )
 
     @staticmethod
@@ -835,6 +982,10 @@ class IngestionService:
         display_status: str | None,
         third_party_exception: bool = False,
         access_barrier: str | None = None,
+        article_id: int | None = None,
+        event_id: int | None = None,
+        pending_progress=None,
+        region: str | None = None,
     ) -> IngestedItem:
         return IngestedItem(
             raw_item_id=raw_id,
@@ -854,6 +1005,10 @@ class IngestionService:
             display_status=display_status,
             third_party_exception=third_party_exception,
             access_barrier=access_barrier,
+            article_id=article_id,
+            event_id=event_id,
+            pending_progress=pending_progress,
+            region=region,
         )
 
     async def _save_raw_item(
@@ -864,6 +1019,7 @@ class IngestionService:
         ingest_status: str,
         skip_reason: str | None,
         now: datetime,
+        article_id: int | None = None,
     ) -> int:
         raw_url = item.url
         url_hash = hash_raw_url(item.resolved_url)
@@ -880,7 +1036,7 @@ class IngestionService:
                     ),
                     fetched_at=now,
                     ingest_status=ingest_status,
-                    article_id=None,
+                    article_id=article_id,
                     skip_reason=(skip_reason[:160] if skip_reason else None),
                 )
                 session.add(raw)

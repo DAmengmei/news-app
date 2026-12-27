@@ -48,6 +48,10 @@ class IngestedItem:
     third_party_exception: bool = False
     access_barrier: str | None = None
     raw_url: str | None = None
+    article_id: int | None = None
+    event_id: int | None = None
+    pending_progress: Any | None = None
+    region: str | None = None
 
 
 @dataclass(slots=True)
@@ -61,6 +65,7 @@ class FetchResult:
     processed: int = 0
     skipped: int = 0
     failed: int = 0
+    merged: int = 0
     items: list[IngestedItem] = field(default_factory=list)
     error: str | None = None
     list_http_status: int | None = None

@@ -14,7 +14,7 @@ from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.db.models.content import Article, RawItem, Source
+from app.db.models.content import Article, Event, RawItem, Source
 from app.db.models.ops import OpsCostLedger, SourceHealthLog
 from app.ingestion.adapters.gdelt import GdeltAdapter
 from app.ingestion.robots_guard import RobotsGuard
@@ -66,11 +66,20 @@ async def session_factory(isolated_test_database_url: str):
                     )
                 ).scalars().all()
                 if ids:
+                    event_ids = (
+                        await session.execute(
+                            select(Article.event_id)
+                            .where(Article.source_id.in_(ids))
+                            .distinct()
+                        )
+                    ).scalars().all()
                     await session.execute(delete(RawItem).where(RawItem.source_id.in_(ids)))
                     await session.execute(
                         delete(SourceHealthLog).where(SourceHealthLog.source_id.in_(ids))
                     )
                     await session.execute(delete(Article).where(Article.source_id.in_(ids)))
+                    if event_ids:
+                        await session.execute(delete(Event).where(Event.id.in_(event_ids)))
                     await session.execute(delete(Source).where(Source.id.in_(ids)))
                 await session.execute(delete(OpsCostLedger))
         await engine.dispose()
@@ -572,6 +581,114 @@ async def test_empty_extraction_is_failed_unavailable_and_not_stored_as_body(
         assert sorted(events) == ["article_load_fail", "fetch_list_ok"]
         ledger = (await session.execute(select(OpsCostLedger))).scalars().all()
         assert len(ledger) == 1 and ledger[0].cost_category == "fetch_body_req"
+
+
+async def test_day_only_timestamp_without_page_refinement_is_skipped(
+    session_factory,
+) -> None:
+    source_id = await _create_source(session_factory)
+    feed = (
+        '<?xml version="1.0"?><rss version="2.0"><channel>'
+        "<title>Day-only timestamp</title>"
+        "<item><title>合成仅日期条目</title>"
+        "<link>https://fixtures.example.test/articles/full.html</link>"
+        "<guid>fixture-day-0001</guid>"
+        "<pubDate>27 Dec 2026</pubDate></item>"
+        "</channel></rss>"
+    )
+    service, inner, log = _make_service(
+        session_factory,
+        {
+            "/feed.xml": (200, feed, "application/rss+xml"),
+            "/articles/full.html": (200, _fixture_text("full.html"), "text/html; charset=utf-8"),
+        },
+    )
+    try:
+        result = await service.run_source_fetch(source_id)
+    finally:
+        await inner.aclose()
+    assert result.status == "ok"
+    assert result.discovered == 1
+    assert result.processed == 0
+    assert result.skipped == 1
+    assert result.failed == 0
+    item = result.items[0]
+    assert item.ingest_status == "skipped_timestamp"
+    assert item.skip_reason is not None and "day_precision" in item.skip_reason
+    assert item.blocks == []
+    assert item.display_status == "unavailable"
+    assert item.article_id is None
+    assert item.event_id is None
+    async with session_factory() as session:
+        raw = (
+            await session.execute(
+                select(RawItem).where(RawItem.source_id == source_id)
+            )
+        ).scalars().all()
+        assert len(raw) == 1
+        assert raw[0].ingest_status == "skipped_timestamp"
+        assert raw[0].article_id is None
+        articles = (
+            await session.execute(select(Article).where(Article.source_id == source_id))
+        ).scalars().all()
+        assert articles == []
+        ledger = (await session.execute(select(OpsCostLedger))).scalars().all()
+        assert len(ledger) == 1
+
+
+async def test_only_nationality_region_match_is_skipped_without_creating_articles(
+    session_factory,
+) -> None:
+    source_id = await _create_source(session_factory)
+    feed = (
+        '<?xml version="1.0"?><rss version="2.0"><channel>'
+        "<title>Nationality only</title>"
+        "<item><title>美国公民被捕</title>"
+        "<link>https://fixtures.example.test/articles/no-region.html</link>"
+        "<guid>fixture-region-0001</guid>"
+        "<pubDate>Sun, 27 Dec 2026 10:15:00 GMT</pubDate></item>"
+        "</channel></rss>"
+    )
+    html = (
+        "<html><body><article><h1>美国公民被捕</h1>"
+        "<p>一名美国公民因涉嫌合成盗窃案被捕，合成警方表示案件仍在调查中，案件细节仅用于测试。</p>"
+        "<p>第二段合成正文。</p></article></body></html>"
+    )
+    service, inner, log = _make_service(
+        session_factory,
+        {
+            "/feed.xml": (200, feed, "application/rss+xml"),
+            "/articles/no-region.html": (200, html, "text/html; charset=utf-8"),
+        },
+    )
+    try:
+        result = await service.run_source_fetch(source_id)
+    finally:
+        await inner.aclose()
+    assert result.status == "ok"
+    assert result.discovered == 1
+    assert result.processed == 0
+    assert result.skipped == 1
+    assert result.failed == 0
+    item = result.items[0]
+    assert item.ingest_status == "skipped_region"
+    assert item.skip_reason == "region:nationality_only"
+    assert item.blocks == []
+    assert item.article_id is None
+    assert item.event_id is None
+    async with session_factory() as session:
+        raw = (
+            await session.execute(
+                select(RawItem).where(RawItem.source_id == source_id)
+            )
+        ).scalars().all()
+        assert len(raw) == 1
+        assert raw[0].ingest_status == "skipped_region"
+        assert raw[0].article_id is None
+        articles = (
+            await session.execute(select(Article).where(Article.source_id == source_id))
+        ).scalars().all()
+        assert articles == []
 
 
 async def test_robots_disallow_pauses_policy_and_never_requests_target(
