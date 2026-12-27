@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
@@ -10,6 +10,7 @@ from sqlalchemy import (
     Boolean,
     CHAR,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -76,6 +77,12 @@ class Source(Base):
     daily_quota_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     daily_quota_used: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("0")
+    )
+    # 记录 daily_quota_used 所属的 UTC 日期，用于跨 UTC 日原子归零。
+    quota_day: Mapped[date] = mapped_column(
+        Date,
+        nullable=False,
+        server_default=text("(now() AT TIME ZONE 'UTC')::date"),
     )
     license_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     license_note: Mapped[str | None] = mapped_column(Text, nullable=True)

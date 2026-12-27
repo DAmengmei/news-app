@@ -1,0 +1,21 @@
+{
+  "results": [
+    {
+      "content_id": "govuk-syn-0001",
+      "title": "Synthetic GOV.UK notice",
+      "base_path": "/government/news/synthetic-notice",
+      "document_type": "news_story",
+      "first_published_at": "2026-12-27T09:00:00Z",
+      "description": "Synthetic list description only."
+    },
+    {
+      "content_id": "govuk-syn-0002",
+      "title": "Synthetic notice with third-party exception",
+      "base_path": "/government/news/synthetic-third-party",
+      "document_type": "news_story",
+      "first_published_at": "2026-12-27T09:05:00+00:00",
+      "third_party_exception": true,
+      "description": "Synthetic third-party sample."
+    }
+  ]
+}

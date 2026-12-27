@@ -17,7 +17,7 @@
 - `deploy/`：Caddyfile 与生产脚本；`scripts/verify.ps1`：统一验证入口；`docs/acceptance/M1.md`～`M4.md`：阶段验收记录。
 - `.env` 与 `secrets/` 不入库；`.env.example` 只放变量名、无害占位值与离线默认值。
 
-## 已实测命令（M1-01、M1-02，2026-12-27）
+## 已实测命令（M1-01、M1-02、M1-03，2026-12-27）
 
 ```powershell
 Copy-Item .env.example .env
@@ -33,8 +33,9 @@ docker compose @dc up -d --wait
 - 本机默认执行策略会拦截 `.ps1`：用 `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` 后再调用 `./scripts/verify.ps1`，或使用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1 -Suite ...`。不要改动机器级策略。
 - 依赖与测试全部在容器内完成：`backend`（Python 3.12、uv 0.8.22、pytest）、`frontend`（Node 22、vue-tsc、Vitest、Vite 6）、`e2e`（Playwright 1.66.1 Chromium）。宿主机无需 Node/Python 安装项目依赖；本机 `npm.ps1` 受执行策略限制，若确需在宿主机调用请用 `npm.cmd`。
 - 隔离项目：开发 `today-meridian-dev`；后端测试 `today-meridian-test`（独立卷，`TEST_DATABASE_URL` → `jw_test`）；前端工具 `today-meridian-tools`；E2E `today-meridian-e2e`（端口 18443，自动清理）。
-- 数据库：5 个 Alembic 迁移（`0001_extensions` → `0005_indexes_seeds`），单头 `0005_indexes_seeds`；共有 34 张表、14 个分类与 6 个默认禁用来源模板。`tests/conftest.py` 在测试库自动迁移到 head；迁移往返测试先清空一次性测试库再 `downgrade base`，之后重新 `upgrade head`。
+- 数据库：6 个 Alembic 迁移（`0001_extensions` → `0006_source_quota_day`），单头 `0006_source_quota_day`；共有 34 张表、14 个分类与 6 个默认禁用来源模板。`tests/conftest.py` 在测试库自动迁移到 head；迁移往返测试先清空一次性测试库再 `downgrade base`，之后重新 `upgrade head`。
 - 来源启用前必须由负责人逐项审查 `docs/sources/review.md`：当前 19 个候选全部 `disabled`、八项许可全部未授权；不得因核查通过而自动启用，也不得绕过 robots/条款/配额人工审查。
+- M1-03 采集测试全部使用 `tests/fixtures/sources/` 合成夹具，实时注入 `httpx.MockTransport` 与假 DNS，禁止在自动测试、开发栈或默认 Worker 中访问真实来源；当前 Worker 尚未注册真实采集任务处理器。
 
 ## 交接要求
 

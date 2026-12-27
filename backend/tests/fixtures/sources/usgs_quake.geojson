@@ -1,0 +1,40 @@
+{
+  "type": "FeatureCollection",
+  "metadata": {
+    "generated": 1798360000000,
+    "title": "Synthetic USGS feed"
+  },
+  "features": [
+    {
+      "type": "Feature",
+      "id": "syn-usgs-0001",
+      "properties": {
+        "mag": 4.2,
+        "place": "Synthetic place, Test Region",
+        "time": 1798360000000,
+        "updated": 1798360600000,
+        "url": "https://earthquake.usgs.gov/earthquakes/eventpage/syn-usgs-0001",
+        "title": "M 4.2 - Synthetic place, Test Region",
+        "status": "reviewed",
+        "tsunami": 0,
+        "net": "syn",
+        "detail": "https://earthquake.usgs.gov/fdsnws/event/1/query?eventid=syn-usgs-0001"
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "syn-usgs-0002",
+      "properties": {
+        "mag": 2.8,
+        "place": "Another synthetic place",
+        "time": 1798361000000,
+        "updated": 1798361200000,
+        "url": "https://earthquake.usgs.gov/earthquakes/eventpage/syn-usgs-0002",
+        "title": "M 2.8 - Another synthetic place",
+        "status": "automatic",
+        "tsunami": 0,
+        "net": "syn"
+      }
+    }
+  ]
+}

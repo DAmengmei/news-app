@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>ECB Synthetic Press Feed</title>
+    <link>https://www.ecb.europa.eu/rss/press.html</link>
+    <item>
+      <title>ECB Governing Council monetary policy decisions</title>
+      <link>https://www.ecb.europa.eu/press/pr/date/2026/html/syn-formal.en.html</link>
+      <guid isPermaLink="false">ecb-syn-formal</guid>
+      <pubDate>Sun, 27 Dec 2026 12:00:00 GMT</pubDate>
+      <category>Monetary policy decisions</category>
+      <description>Synthetic formal decision summary.</description>
+    </item>
+    <item>
+      <title>Speech by a synthetic official on the economic outlook</title>
+      <link>https://www.ecb.europa.eu/press/key/date/2026/html/syn-speech.en.html</link>
+      <guid isPermaLink="false">ecb-syn-speech</guid>
+      <pubDate>Sun, 27 Dec 2026 13:00:00 GMT</pubDate>
+      <category>Speeches</category>
+      <description>Remarks prepared for a synthetic event.</description>
+    </item>
+  </channel>
+</rss>

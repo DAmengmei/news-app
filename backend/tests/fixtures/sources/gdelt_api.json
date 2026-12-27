@@ -1,0 +1,14 @@
+{
+  "articles": [
+    {
+      "url": "https://publisher.example.test/story/synthetic-quake-1",
+      "title": "Synthetic quake update from a clue",
+      "seendate": "20261227T101500Z",
+      "domain": "publisher.example.test",
+      "language": "English",
+      "sourcecountry": "Japan",
+      "socialimage": "https://publisher.example.test/images/synthetic.jpg",
+      "snippet": "Synthetic GDELT aggregate snippet that must never be used as full text."
+    }
+  ]
+}

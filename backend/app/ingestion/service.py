@@ -1,0 +1,1024 @@
+"""来源采集服务：调度、配额、robots/SSRF、适配器、正文抽取、审计与健康日志。"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import time
+from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit, urlunsplit
+
+from sqlalchemy import case, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.db.models.content import RawItem, Source
+from app.ingestion.adapters import build_adapter
+from app.ingestion.adapters.base import BaseAdapter
+from app.ingestion.adapters.web_extractor import ContentExtractor
+from app.ingestion.models import FetchResult, IngestedItem, ListItem
+from app.ingestion.robots_guard import RobotsGuard
+from app.ingestion.safe_http import (
+    BlockedRequestError,
+    HttpResponse,
+    RobotsDisallowedError,
+    SafeHttpClient,
+    SafeHttpError,
+)
+from app.ingestion.source_policy import (
+    QuotaExhaustedError,
+    SourceNotFetchableError,
+    consume_source_quota,
+    record_body_request_ledger,
+    record_source_health,
+    resolve_content_permission,
+    utcnow,
+)
+
+logger = logging.getLogger("jw.ingestion")
+
+
+def normalize_raw_url(raw_url: str) -> str:
+    """最小的 URL 归一化：用于 raw_items.url_hash；完整规范化在 M1-04 继续加强。"""
+    text = (raw_url or "").strip()
+    parts = urlsplit(text)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and not (
+        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    ):
+        netloc = f"{netloc}:{port}"
+    path = parts.path or "/"
+    return urlunsplit((scheme, netloc, path, parts.query, ""))
+
+
+def hash_raw_url(raw_url: str) -> str:
+    return hashlib.sha256(normalize_raw_url(raw_url).encode("utf-8")).hexdigest()
+
+
+def _next_utc_midnight(now: datetime) -> datetime:
+    next_day = now.astimezone(timezone.utc) + timedelta(days=1)
+    return next_day.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+class IngestionService:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        http_client: SafeHttpClient | None = None,
+        robots_guard: RobotsGuard | None = None,
+        adapters: Mapping[str, BaseAdapter] | None = None,
+        clock=utcnow,
+        timeout_s: float = 15.0,
+    ) -> None:
+        self.session_factory = session_factory
+        self._owns_http = http_client is None
+        self.http = http_client or SafeHttpClient(timeout_s=timeout_s)
+        self.robots = robots_guard or RobotsGuard(self.http)
+        self.adapters = dict(adapters or {})
+        self.extractor = ContentExtractor()
+        self.clock = clock
+        self.timeout_s = timeout_s
+
+    async def aclose(self) -> None:
+        if self._owns_http:
+            await self.http.aclose()
+
+    async def run_due_sources(self, *, now: datetime | None = None) -> list[FetchResult]:
+        """处理所有到期且启用采集的来源；单个来源失败不影响其他来源。"""
+        moment = now or self.clock()
+        async with self.session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(Source.id)
+                    .where(
+                        Source.status == "active",
+                        Source.allow_fetch.is_(True),
+                        Source.next_fetch_at <= moment,
+                    )
+                    .order_by(
+                        case(
+                            (Source.source_type == "api", 0),
+                            (Source.source_type == "rss", 1),
+                            else_=2,
+                        ),
+                        Source.id.asc(),
+                    )
+                )
+            ).all()
+        source_ids = [int(row[0]) for row in rows]
+        results: list[FetchResult] = []
+        for source_id in source_ids:
+            try:
+                result = await self.run_source_fetch(source_id, now=moment)
+            except Exception as exc:  # noqa: BLE001 - 隔离单来源故障
+                logger.warning("source %s fetch crashed: %s", source_id, type(exc).__name__)
+                result = FetchResult(
+                    source_id=source_id,
+                    source_code="",
+                    status="failed",
+                    error=f"unexpected:{type(exc).__name__}",
+                )
+            results.append(result)
+        return results
+
+    async def run_source_fetch(
+        self,
+        source_id: int,
+        *,
+        now: datetime | None = None,
+    ) -> FetchResult:
+        moment = now or self.clock()
+        async with self.session_factory() as session:
+            async with session.begin():
+                source = await session.get(Source, source_id)
+            if source is None:
+                return FetchResult(source_id, "", status="skipped", error="source_not_found")
+            source_code = source.code
+            if source.status != "active" or not source.allow_fetch:
+                return FetchResult(
+                    source_id,
+                    source_code,
+                    status="skipped",
+                    error=f"source_not_fetchable:status={source.status}:allow_fetch={source.allow_fetch}",
+                )
+            adapter = self.adapters.get(source_code) or build_adapter(source)
+            if adapter is None:
+                return FetchResult(
+                    source_id,
+                    source_code,
+                    status="failed",
+                    error="unsupported_adapter",
+                )
+            interval_min = source.fetch_interval_min or 30
+            base_domain = source.base_domain
+            allowed_paths = list(source.allowed_paths or [])
+            try:
+                async with session.begin():
+                    await consume_source_quota(session, source_id, now=moment)
+            except QuotaExhaustedError as exc:
+                await self._pause_source_for_quota(
+                    source_id,
+                    moment,
+                    detail=str(exc),
+                )
+                return FetchResult(
+                    source_id,
+                    source_code,
+                    status="quota_exhausted",
+                    error=str(exc),
+                )
+            except SourceNotFetchableError as exc:
+                return FetchResult(source_id, source_code, status="skipped", error=str(exc))
+            list_url, list_headers, list_params = adapter.list_request(source)
+
+        started = time.perf_counter()
+        try:
+            response = await self.http.safe_get(
+                list_url,
+                [base_domain],
+                allowed_paths=allowed_paths or None,
+                robots_guard=self.robots,
+                headers=list_headers,
+                params=list_params or None,
+                timeout_s=self.timeout_s,
+            )
+        except RobotsDisallowedError as exc:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            await self._pause_source_for_policy(
+                source_id,
+                moment,
+                detail=str(exc),
+                latency_ms=latency_ms,
+            )
+            return FetchResult(
+                source_id,
+                source_code,
+                status="policy_paused",
+                error=str(exc),
+            )
+        except SafeHttpError as exc:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            await self._record_list_failure(
+                source_id,
+                moment,
+                detail=str(exc),
+                latency_ms=latency_ms,
+            )
+            return FetchResult(
+                source_id,
+                source_code,
+                status="failed",
+                error=str(exc),
+            )
+
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        if response.status_code == 429:
+            await self._pause_source_for_quota(
+                source_id,
+                moment,
+                detail="rate_limited",
+                http_status=429,
+                latency_ms=latency_ms,
+                rate_limited=True,
+            )
+            return FetchResult(
+                source_id,
+                source_code,
+                status="rate_limited",
+                list_http_status=429,
+                error="rate_limited",
+            )
+        if not (200 <= response.status_code < 300):
+            await self._record_list_failure(
+                source_id,
+                moment,
+                detail=f"http_{response.status_code}",
+                http_status=response.status_code,
+                latency_ms=latency_ms,
+            )
+            return FetchResult(
+                source_id,
+                source_code,
+                status="failed",
+                list_http_status=response.status_code,
+                error=f"http_{response.status_code}",
+            )
+        try:
+            items = adapter.parse_list(response, source)
+        except Exception as exc:  # noqa: BLE001 - 适配器解析失败要落日志而不是崩溃
+            await self._record_list_failure(
+                source_id,
+                moment,
+                detail=f"parse_error:{type(exc).__name__}:{exc}"[:500],
+                http_status=response.status_code,
+                latency_ms=latency_ms,
+            )
+            return FetchResult(
+                source_id,
+                source_code,
+                status="failed",
+                list_http_status=response.status_code,
+                error=f"parse_error:{exc}",
+            )
+
+        await self._record_list_success(
+            source_id,
+            moment,
+            latency_ms=latency_ms,
+            http_status=response.status_code,
+            discovered=len(items),
+            interval_min=interval_min,
+        )
+        result = FetchResult(
+            source_id=source_id,
+            source_code=source_code,
+            status="ok",
+            discovered=len(items),
+            list_http_status=response.status_code,
+        )
+        stop_reason: str | None = None
+        stop_status: str | None = None
+        for item in items:
+            if stop_reason is not None:
+                ingested = await self._record_unprocessed_item(
+                    source,
+                    item,
+                    moment,
+                    skip_reason=stop_reason,
+                )
+                result.items.append(ingested)
+                result.failed += 1
+                continue
+            ingested, item_stop_reason, item_stop_status = await self._process_item(
+                source,
+                adapter,
+                item,
+                moment,
+            )
+            result.items.append(ingested)
+            if ingested.ingest_status == "processed":
+                result.processed += 1
+            elif ingested.ingest_status == "skipped_license":
+                result.skipped += 1
+            else:
+                result.failed += 1
+            if item_stop_reason is not None:
+                stop_reason = item_stop_reason
+                stop_status = item_stop_status
+                if stop_status:
+                    result.status = stop_status
+                    result.error = item_stop_reason
+        return result
+
+    async def _process_item(
+        self,
+        source: Source,
+        adapter: BaseAdapter,
+        item: ListItem,
+        now: datetime,
+    ) -> tuple[IngestedItem, str | None, str | None]:
+        if item.clue_only or item.metadata.get("clue_only"):
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="skipped_license",
+                skip_reason="clue_only: original publisher permission required",
+                now=now,
+            )
+            ingested = self._make_ingested(
+                raw_id,
+                item,
+                ingest_status="skipped_license",
+                skip_reason="clue_only: original publisher permission required",
+                blocks=[],
+                display_status="restricted",
+            )
+            return ingested, None, None
+
+        if not adapter.requires_body_fetch(item, source):
+            third_party = bool(item.metadata.get("third_party_exception"))
+            permission = resolve_content_permission(
+                source,
+                third_party_exception=third_party,
+            )
+            blocks = adapter.direct_content(item, source) or []
+            if third_party:
+                status, reason, blocks_out = (
+                    "skipped_license",
+                    "third_party_exception",
+                    [],
+                )
+            elif permission.can_store_full_text and blocks:
+                status, reason, blocks_out = "processed", None, self._index_blocks(blocks)
+            elif blocks:
+                status, reason, blocks_out = (
+                    "skipped_license",
+                    f"display_mode_{permission.display_status}_not_full_text",
+                    [],
+                )
+            else:
+                status, reason, blocks_out = "failed", "empty_content", []
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status=status,
+                skip_reason=reason,
+                now=now,
+            )
+            return (
+                self._make_ingested(
+                    raw_id,
+                    item,
+                    ingest_status=status,
+                    skip_reason=reason,
+                    blocks=blocks_out,
+                    display_status=permission.display_status,
+                    third_party_exception=third_party,
+                ),
+                None,
+                None,
+            )
+
+        if not (
+            source.display_mode in {"full", "excerpt"} or source.allow_summary
+        ):
+            reason = "no_body_fetch_permission"
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="skipped_license",
+                skip_reason=reason,
+                now=now,
+            )
+            return (
+                self._make_ingested(
+                    raw_id,
+                    item,
+                    ingest_status="skipped_license",
+                    skip_reason=reason,
+                    blocks=[],
+                    display_status=resolve_content_permission(source).display_status,
+                ),
+                None,
+                None,
+            )
+
+        try:
+            async with self.session_factory() as session:
+                async with session.begin():
+                    await consume_source_quota(session, source.id, now=now)
+        except QuotaExhaustedError as exc:
+            await self._pause_source_for_quota(source.id, now, detail=str(exc))
+            reason = "quota_exhausted_before_body"
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="failed",
+                skip_reason=reason,
+                now=now,
+            )
+            return (
+                self._make_ingested(
+                    raw_id,
+                    item,
+                    ingest_status="failed",
+                    skip_reason=reason,
+                    blocks=[],
+                    display_status="unavailable",
+                ),
+                "quota_exhausted",
+                "quota_exhausted",
+            )
+        except SourceNotFetchableError as exc:
+            reason = f"source_not_fetchable:{exc}"
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="failed",
+                skip_reason=reason[:160],
+                now=now,
+            )
+            return (
+                self._make_ingested(
+                    raw_id,
+                    item,
+                    ingest_status="failed",
+                    skip_reason=reason[:160],
+                    blocks=[],
+                    display_status="unavailable",
+                ),
+                "source_not_fetchable",
+                "failed",
+            )
+
+        raw_url_hash = hash_raw_url(item.resolved_url)
+        started = time.perf_counter()
+        try:
+            body_response = await self.http.safe_get(
+                item.url,
+                [source.base_domain],
+                allowed_paths=list(source.allowed_paths or []) or None,
+                robots_guard=self.robots,
+                headers=adapter.body_request_headers(item, source),
+                timeout_s=self.timeout_s,
+            )
+        except RobotsDisallowedError as exc:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            await self._pause_source_for_policy(
+                source.id,
+                now,
+                detail=str(exc),
+                latency_ms=latency_ms,
+            )
+            reason = "robots_disallowed"
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="skipped_license",
+                skip_reason=reason,
+                now=now,
+            )
+            return (
+                self._make_ingested(
+                    raw_id,
+                    item,
+                    ingest_status="skipped_license",
+                    skip_reason=reason,
+                    blocks=[],
+                    display_status="restricted",
+                ),
+                "policy_paused",
+                "policy_paused",
+            )
+        except SafeHttpError as exc:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            charge = not isinstance(exc, BlockedRequestError)
+            await self._record_body_attempt(
+                source.id,
+                now,
+                event_type="fetch_fail",
+                latency_ms=latency_ms,
+                http_status=None,
+                detail=str(exc),
+                ref_id=raw_url_hash,
+                charge=charge,
+            )
+            reason = str(exc)[:160]
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="failed",
+                skip_reason=reason,
+                now=now,
+            )
+            return (
+                self._make_ingested(
+                    raw_id,
+                    item,
+                    ingest_status="failed",
+                    skip_reason=reason,
+                    blocks=[],
+                    display_status="unavailable",
+                ),
+                None,
+                None,
+            )
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        if body_response.status_code == 429:
+            await self._pause_source_for_quota(
+                source.id,
+                now,
+                detail="rate_limited_body",
+                http_status=429,
+                latency_ms=latency_ms,
+                rate_limited=True,
+                ref_id=raw_url_hash,
+                charge=True,
+            )
+            reason = "rate_limited_body"
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="failed",
+                skip_reason=reason,
+                now=now,
+            )
+            return (
+                self._make_ingested(
+                    raw_id,
+                    item,
+                    ingest_status="failed",
+                    skip_reason=reason,
+                    blocks=[],
+                    display_status="unavailable",
+                ),
+                "rate_limited",
+                "rate_limited",
+            )
+        if body_response.status_code >= 400:
+            event_type = "article_load_fail" if body_response.status_code in {404, 410} else "fetch_fail"
+            await self._record_body_attempt(
+                source.id,
+                now,
+                event_type=event_type,
+                latency_ms=latency_ms,
+                http_status=body_response.status_code,
+                detail=f"http_{body_response.status_code}",
+                ref_id=raw_url_hash,
+                charge=True,
+            )
+            reason = f"http_{body_response.status_code}"
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="failed",
+                skip_reason=reason,
+                now=now,
+            )
+            return (
+                self._make_ingested(
+                    raw_id,
+                    item,
+                    ingest_status="failed",
+                    skip_reason=reason,
+                    blocks=[],
+                    display_status="unavailable",
+                ),
+                None,
+                None,
+            )
+
+        extraction = self.extractor.analyse_html(
+            body_response.text,
+            allow_images=bool(source.allow_images),
+            base_url=body_response.url,
+        )
+        third_party = bool(
+            extraction.third_party_exception
+            or item.metadata.get("third_party_exception")
+        )
+        if extraction.access_barrier:
+            await self._record_body_attempt(
+                source.id,
+                now,
+                event_type="article_load_fail",
+                latency_ms=latency_ms,
+                http_status=body_response.status_code,
+                detail=f"access_barrier:{extraction.access_barrier}",
+                ref_id=raw_url_hash,
+                charge=True,
+            )
+            reason = f"access_barrier:{extraction.access_barrier}"
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="failed",
+                skip_reason=reason,
+                now=now,
+            )
+            return (
+                self._make_ingested(
+                    raw_id,
+                    item,
+                    ingest_status="failed",
+                    skip_reason=reason,
+                    blocks=[],
+                    display_status="unavailable",
+                    access_barrier=extraction.access_barrier,
+                    third_party_exception=third_party,
+                ),
+                None,
+                None,
+            )
+        permission = resolve_content_permission(
+            source,
+            third_party_exception=third_party,
+        )
+        if third_party:
+            await self._record_body_attempt(
+                source.id,
+                now,
+                event_type="fetch_body_ok",
+                latency_ms=latency_ms,
+                http_status=body_response.status_code,
+                detail="third_party_exception:full_text_withheld",
+                ref_id=raw_url_hash,
+                charge=True,
+            )
+            reason = "third_party_exception"
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="skipped_license",
+                skip_reason=reason,
+                now=now,
+            )
+            return (
+                self._make_ingested(
+                    raw_id,
+                    item,
+                    ingest_status="skipped_license",
+                    skip_reason=reason,
+                    blocks=[],
+                    display_status="restricted",
+                    third_party_exception=True,
+                ),
+                None,
+                None,
+            )
+        if not extraction.blocks:
+            await self._record_body_attempt(
+                source.id,
+                now,
+                event_type="article_load_fail",
+                latency_ms=latency_ms,
+                http_status=body_response.status_code,
+                detail="empty_content",
+                ref_id=raw_url_hash,
+                charge=True,
+            )
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="failed",
+                skip_reason="empty_content",
+                now=now,
+            )
+            return (
+                self._make_ingested(
+                    raw_id,
+                    item,
+                    ingest_status="failed",
+                    skip_reason="empty_content",
+                    blocks=[],
+                    display_status=permission.display_status,
+                ),
+                None,
+                None,
+            )
+        if not permission.can_store_full_text:
+            reason = f"display_mode_{permission.display_status}_not_full_text"
+            await self._record_body_attempt(
+                source.id,
+                now,
+                event_type="fetch_body_ok",
+                latency_ms=latency_ms,
+                http_status=body_response.status_code,
+                detail=f"withheld:{reason}",
+                ref_id=raw_url_hash,
+                charge=True,
+            )
+            raw_id = await self._save_raw_item(
+                source.id,
+                item,
+                ingest_status="skipped_license",
+                skip_reason=reason,
+                now=now,
+            )
+            return (
+                self._make_ingested(
+                    raw_id,
+                    item,
+                    ingest_status="skipped_license",
+                    skip_reason=reason,
+                    blocks=[],
+                    display_status=permission.display_status,
+                ),
+                None,
+                None,
+            )
+
+        blocks = self._index_blocks(extraction.blocks)
+        await self._record_body_attempt(
+            source.id,
+            now,
+            event_type="fetch_body_ok",
+            latency_ms=latency_ms,
+            http_status=body_response.status_code,
+            detail=f"blocks={len(blocks)}",
+            ref_id=raw_url_hash,
+            charge=True,
+        )
+        raw_id = await self._save_raw_item(
+            source.id,
+            item,
+            ingest_status="processed",
+            skip_reason=None,
+            now=now,
+        )
+        return (
+            self._make_ingested(
+                raw_id,
+                item,
+                ingest_status="processed",
+                skip_reason=None,
+                blocks=blocks,
+                display_status="full",
+            ),
+            None,
+            None,
+        )
+
+    @staticmethod
+    def _index_blocks(blocks: list[dict]) -> list[dict]:
+        indexed: list[dict] = []
+        for index, block in enumerate(blocks):
+            normalized = dict(block)
+            normalized["index"] = index
+            indexed.append(normalized)
+        return indexed
+
+    def _make_ingested(
+        self,
+        raw_id: int,
+        item: ListItem,
+        *,
+        ingest_status: str,
+        skip_reason: str | None,
+        blocks: list[dict],
+        display_status: str | None,
+        third_party_exception: bool = False,
+        access_barrier: str | None = None,
+    ) -> IngestedItem:
+        return IngestedItem(
+            raw_item_id=raw_id,
+            url=item.resolved_url,
+            raw_url=item.url,
+            title=item.title,
+            source_item_id=item.source_item_id,
+            raw_published_str=item.raw_published_str,
+            published_at=item.published_at,
+            origin_name=item.origin_name,
+            external_event_key=item.metadata.get("external_event_key"),
+            statement_kind=item.metadata.get("statement_kind"),
+            metadata=dict(item.metadata),
+            ingest_status=ingest_status,
+            skip_reason=skip_reason,
+            blocks=blocks,
+            display_status=display_status,
+            third_party_exception=third_party_exception,
+            access_barrier=access_barrier,
+        )
+
+    async def _save_raw_item(
+        self,
+        source_id: int,
+        item: ListItem,
+        *,
+        ingest_status: str,
+        skip_reason: str | None,
+        now: datetime,
+    ) -> int:
+        raw_url = item.url
+        url_hash = hash_raw_url(item.resolved_url)
+        async with self.session_factory() as session:
+            async with session.begin():
+                raw = RawItem(
+                    source_id=source_id,
+                    raw_url=raw_url,
+                    url_hash=url_hash,
+                    source_item_id=(item.source_item_id[:128] if item.source_item_id else None),
+                    raw_title=item.title or None,
+                    raw_published_str=(
+                        item.raw_published_str[:64] if item.raw_published_str else None
+                    ),
+                    fetched_at=now,
+                    ingest_status=ingest_status,
+                    article_id=None,
+                    skip_reason=(skip_reason[:160] if skip_reason else None),
+                )
+                session.add(raw)
+                await session.flush()
+                return int(raw.id)
+
+    async def _record_unprocessed_item(
+        self,
+        source: Source,
+        item: ListItem,
+        now: datetime,
+        *,
+        skip_reason: str,
+    ) -> IngestedItem:
+        raw_id = await self._save_raw_item(
+            source.id,
+            item,
+            ingest_status="failed",
+            skip_reason=skip_reason,
+            now=now,
+        )
+        return self._make_ingested(
+            raw_id,
+            item,
+            ingest_status="failed",
+            skip_reason=skip_reason,
+            blocks=[],
+            display_status="unavailable",
+        )
+
+    async def _record_list_success(
+        self,
+        source_id: int,
+        now: datetime,
+        *,
+        latency_ms: int,
+        http_status: int,
+        discovered: int,
+        interval_min: int,
+    ) -> None:
+        async with self.session_factory() as session:
+            async with session.begin():
+                await record_source_health(
+                    session,
+                    source_id,
+                    "fetch_list_ok",
+                    latency_ms=latency_ms,
+                    http_status=http_status,
+                    detail=f"items={discovered}",
+                    now=now,
+                )
+                await session.execute(
+                    update(Source)
+                    .where(Source.id == source_id)
+                    .values(
+                        consecutive_failures=0,
+                        last_success_at=now,
+                        next_fetch_at=now + timedelta(minutes=interval_min),
+                        updated_at=now,
+                    )
+                )
+
+    async def _record_list_failure(
+        self,
+        source_id: int,
+        now: datetime,
+        *,
+        detail: str,
+        latency_ms: int,
+        http_status: int | None = None,
+    ) -> None:
+        async with self.session_factory() as session:
+            async with session.begin():
+                source = await session.get(Source, source_id)
+                if source is not None:
+                    failures = (source.consecutive_failures or 0) + 1
+                    source.consecutive_failures = failures
+                    interval_min = source.fetch_interval_min or 30
+                    backoff_min = interval_min * (2 ** min(failures - 1, 4))
+                    source.next_fetch_at = now + timedelta(minutes=backoff_min)
+                    if failures >= 3:
+                        source.status = "paused_error"
+                    source.updated_at = now
+                await record_source_health(
+                    session,
+                    source_id,
+                    "fetch_fail",
+                    latency_ms=latency_ms,
+                    http_status=http_status,
+                    detail=detail,
+                    now=now,
+                )
+
+    async def _pause_source_for_quota(
+        self,
+        source_id: int,
+        now: datetime,
+        *,
+        detail: str,
+        http_status: int | None = None,
+        latency_ms: int | None = None,
+        rate_limited: bool = False,
+        ref_id: str | None = None,
+        charge: bool = False,
+    ) -> None:
+        async with self.session_factory() as session:
+            async with session.begin():
+                source = await session.get(Source, source_id)
+                if source is not None:
+                    source.status = "paused_quota"
+                    interval_min = source.fetch_interval_min or 30
+                    source.next_fetch_at = (
+                        now + timedelta(minutes=interval_min)
+                        if rate_limited
+                        else _next_utc_midnight(now)
+                    )
+                    source.updated_at = now
+                await record_source_health(
+                    session,
+                    source_id,
+                    "quota_hit",
+                    latency_ms=latency_ms,
+                    http_status=http_status,
+                    detail=detail,
+                    now=now,
+                )
+                if charge and ref_id:
+                    await record_body_request_ledger(
+                        session,
+                        ref_id=ref_id,
+                        now=now,
+                    )
+
+    async def _pause_source_for_policy(
+        self,
+        source_id: int,
+        now: datetime,
+        *,
+        detail: str,
+        latency_ms: int | None = None,
+        http_status: int | None = None,
+    ) -> None:
+        async with self.session_factory() as session:
+            async with session.begin():
+                source = await session.get(Source, source_id)
+                if source is not None:
+                    source.status = "paused_policy"
+                    source.next_fetch_at = now + timedelta(
+                        minutes=source.fetch_interval_min or 30
+                    )
+                    source.updated_at = now
+                await record_source_health(
+                    session,
+                    source_id,
+                    "policy_changed",
+                    latency_ms=latency_ms,
+                    http_status=http_status,
+                    detail=detail,
+                    now=now,
+                )
+
+    async def _record_body_attempt(
+        self,
+        source_id: int,
+        now: datetime,
+        *,
+        event_type: str,
+        latency_ms: int,
+        http_status: int | None,
+        detail: str,
+        ref_id: str,
+        charge: bool,
+    ) -> None:
+        async with self.session_factory() as session:
+            async with session.begin():
+                await record_source_health(
+                    session,
+                    source_id,
+                    event_type,
+                    latency_ms=latency_ms,
+                    http_status=http_status,
+                    detail=detail,
+                    now=now,
+                )
+                if charge:
+                    await record_body_request_ledger(
+                        session,
+                        ref_id=ref_id,
+                        now=now,
+                    )

@@ -82,7 +82,7 @@ def test_models_register_exact_design_tables_and_single_migration_head() -> None
     config = Config(str(BACKEND_DIR / "alembic.ini"))
     config.set_main_option("script_location", str(BACKEND_DIR / "migrations"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["0005_indexes_seeds"]
+    assert script.get_heads() == ["0006_source_quota_day"]
 
 
 async def test_upgrade_downgrade_upgrade_in_disposable_test_database(
@@ -99,7 +99,7 @@ async def test_upgrade_downgrade_upgrade_in_disposable_test_database(
     assert DESIGN_TABLES.issubset(actual_tables)
     assert await _fetch_scalar(
         isolated_test_database_url, "SELECT version_num FROM alembic_version"
-    ) == "0005_indexes_seeds"
+    ) == "0006_source_quota_day"
     extensions = {
         row[0]
         for row in await _fetch_all(
@@ -194,4 +194,4 @@ async def test_upgrade_downgrade_upgrade_in_disposable_test_database(
     )
     assert await _fetch_scalar(
         isolated_test_database_url, "SELECT version_num FROM alembic_version"
-    ) == "0005_indexes_seeds"
+    ) == "0006_source_quota_day"

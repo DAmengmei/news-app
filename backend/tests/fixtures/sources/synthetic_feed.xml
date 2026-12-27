@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Synthetic Fixture Feed</title>
+    <link>https://fixtures.example.test/</link>
+    <item>
+      <title>合成全文条目</title>
+      <link>https://fixtures.example.test/articles/full.html</link>
+      <guid isPermaLink="false">fixture-full-0001</guid>
+      <pubDate>Sun, 27 Dec 2026 10:15:00 GMT</pubDate>
+      <description>列表摘要不得作为正文。</description>
+    </item>
+    <item>
+      <title>合成第三方例外条目</title>
+      <link>https://fixtures.example.test/articles/third_party.html</link>
+      <guid isPermaLink="false">fixture-third-party-0001</guid>
+      <pubDate>Sun, 27 Dec 2026 10:20:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>
