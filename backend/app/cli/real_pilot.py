@@ -98,6 +98,8 @@ async def _run(args: argparse.Namespace) -> int:
         session_factory,
         http_client=http_client,
         robots_guard=robots,
+        # 受控真实抓取联调不触发摘要队列；真实摘要仍需负责人单独批准。
+        enqueue_summary_jobs=False,
     )
     print(
         json.dumps(

@@ -132,6 +132,10 @@ def body_text_hash(blocks: Sequence[dict[str, Any]] | None) -> str | None:
         block_type = str(block.get("type") or "")
         if block_type not in {"paragraph", "heading", "quote"}:
             continue
+        # 一级标题是报道标题（另有 title_original 字段），不计入正文哈希，
+        # 这样仅改标题的同稿转载可以复用同源同文摘要缓存。
+        if block_type == "heading" and str(block.get("level")) == "1":
+            continue
         text = _clean_block_text(block.get("text"))
         if not text:
             continue

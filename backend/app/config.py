@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from functools import lru_cache
 from typing import Literal
 
@@ -39,6 +40,17 @@ class Settings(BaseSettings):
     worker_poll_seconds: float = Field(default=1.0, gt=0, le=60)
     worker_lease_seconds: float = Field(default=60.0, gt=0, le=3600)
     worker_jobs_per_poll: int = Field(default=20, ge=1, le=500)
+
+    # M1-05 同版摘要与月度全口径预算（默认 stub；真实模型必须显式配置并获负责人批准）。
+    llm_base_url: str = ""
+    llm_model: str = ""
+    llm_api_key: str = ""
+    llm_input_price_cny_per_mtok: Decimal = Decimal("10")
+    llm_output_price_cny_per_mtok: Decimal = Decimal("40")
+    llm_max_output_tokens: int = Field(default=220, ge=60, le=4000)
+    fixed_monthly_cny: Decimal = Decimal("80")
+    budget_warn_cny: Decimal = Decimal("120")
+    budget_cap_cny: Decimal = Decimal("150")
 
 
 @lru_cache

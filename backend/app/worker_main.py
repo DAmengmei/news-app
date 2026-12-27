@@ -15,7 +15,13 @@ from pathlib import Path
 
 from app.config import Settings, get_settings
 from app.db.session import Database
-from app.delivery.job_runner import JobContext, JobHandler, JobLease, process_due_jobs
+from app.delivery.job_runner import (
+    JobContext,
+    JobHandler,
+    JobLease,
+    PermanentJobError,
+    process_due_jobs,
+)
 from app.logging_setup import configure_logging
 
 logger = logging.getLogger("jw.worker")
@@ -52,8 +58,49 @@ async def _handle_system_noop(lease: JobLease, context: JobContext) -> None:
     logger.info("system.noop job %s completed by %s", lease.id, context.worker_id)
 
 
+async def _handle_summary_progress(lease: JobLease, context: JobContext) -> None:
+    """处理待摘要进展：默认 stub；预算/许可/校验失败不重试，模型故障按租约重试。"""
+    from app.ingestion.llm_client import LLMConfigurationError
+    from app.ingestion.summary_service import build_summary_service
+
+    try:
+        service = build_summary_service(context.session_factory, context.settings)
+    except LLMConfigurationError as exc:
+        raise PermanentJobError(f"llm_configuration_error: {exc}") from exc
+    outcome = await service.process_pending_progress(lease.payload)
+    if outcome.status in {"published", "existing"}:
+        logger.info(
+            "summary.progress job %s %s event_version=%s summary=%s",
+            lease.id,
+            outcome.status,
+            outcome.event_version_id,
+            outcome.summary_id,
+        )
+        return
+    if outcome.status in {
+        "blocked_budget",
+        "rejected",
+        "no_eligible_candidate",
+        "invalid_payload",
+    }:
+        raise PermanentJobError(
+            f"summary_{outcome.status}:{outcome.reason or ''}:"
+            f"{','.join(outcome.reasons)}"[:1000]
+        )
+    if outcome.status == "llm_error" and outcome.reason == "llm_configuration_error":
+        raise PermanentJobError(
+            f"llm_configuration_error:{outcome.error or ''}"[:1000]
+        )
+    raise RuntimeError(
+        f"summary_{outcome.status}:{outcome.reason or ''}:{outcome.error or ''}"[:1000]
+    )
+
+
 # 后续任务在此注册真实的采集/编排/投递处理器；未知 job_type 会被安全标记为失败。
-JOB_HANDLERS: dict[str, JobHandler] = {"system.noop": _handle_system_noop}
+JOB_HANDLERS: dict[str, JobHandler] = {
+    "system.noop": _handle_system_noop,
+    "summary.progress": _handle_summary_progress,
+}
 
 
 async def run_worker(

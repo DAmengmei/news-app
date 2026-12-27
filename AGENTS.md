@@ -17,7 +17,7 @@
 - `deploy/`：Caddyfile 与生产脚本；`scripts/verify.ps1`：统一验证入口；`docs/acceptance/M1.md`～`M4.md`：阶段验收记录。
 - `.env` 与 `secrets/` 不入库；`.env.example` 只放变量名、无害占位值与离线默认值。
 
-## 已实测命令（M1-01、M1-02、M1-03、M1-04，2026-12-27）
+## 已实测命令（M1-01、M1-02、M1-03、M1-04、M1-05，2026-12-27）
 
 ```powershell
 Copy-Item .env.example .env
@@ -35,8 +35,9 @@ docker compose @dc up -d --wait
 - 隔离项目：开发 `today-meridian-dev`；后端测试 `today-meridian-test`（独立卷，`TEST_DATABASE_URL` → `jw_test`）；前端工具 `today-meridian-tools`；E2E `today-meridian-e2e`（端口 18443，自动清理）。
 - 数据库：8 个 Alembic 迁移（`0001_extensions` → `0008_pause_ec_press_rss`），单头 `0008_pause_ec_press_rss`；共有 34 张表、14 个分类、6 个来源模板，以及经负责人批准的 3 个 `active` 来源（`fed_press_rss`、`cna`、`china_news_service`）和被负责人暂停的 `ec_press_rss`（`disabled`、`allow_fetch=false`）。`tests/conftest.py` 在测试库自动迁移到 head；迁移往返测试先清空一次性测试库再 `downgrade base`，之后重新 `upgrade head`。
 - 来源启用前必须由负责人逐项审查 `docs/sources/review.md` 并在 `docs/sources/approvals.md` 记录：当前 `fed_press_rss`、`cna`、`china_news_service` 为 `active`（`allow_fetch`/`allow_summary`/`allow_distribution=true`、`display_mode=full`，图片/离线缓存/公开网址外发/摘要外发均为 false）；`ec_press_rss` 已于 2026-12-27 被负责人暂停为 `disabled`/`allow_fetch=false`（保留历史许可列，禁用期间不抓取/不摘要/不分发）；其余 15 个候选保持 `disabled` 且八项许可全部未授权。不得因核查通过而自动启用，也不得绕过 robots/条款/配额人工审查；重新启用 EC 需负责人再次明确批准。
-- M1-03/M1-04 测试全部使用 `tests/fixtures/sources/` 合成夹具，注入 `httpx.MockTransport` 与假 DNS，禁止在自动测试、开发栈或默认 Worker 中访问真实来源；真实联调只能经 `ALLOW_REAL_PILOT=1` 的 `python -m app.cli.real_pilot`（仅接受上述 4 个批准过的 code，默认 `--max-items 1`），Docker Desktop 出口代理例外还须同时 `--allow-egress-proxy` 与 `ALLOW_DOCKER_DESKTOP_EGRESS_PROXY=1`，默认严格拒绝 `198.18.0.0/15` 与 `2001:2::/48`；联调后必须把 api 容器从 `today-meridian-dev_edge` 断开，恢复仅内部网络。当前 Worker 尚未注册真实采集/摘要任务处理器。
-- M1-04 已持久化 `events`、`event_categories`、`articles`、`article_versions` 并输出 `PendingProgress`；**不得**写占位摘要或占位 `EventVersion`；新建事件 `current_version_no=0`、`latest_news_at=first_published_at` 为未发布基线，正式进展与 `latest_news_at` 由 M1-05 摘要校验成功后原子推进。当前后端测试 93 项（含仅合成样本的 200 次转载、同城不同地震编号、拟议→通过、拆分与窗口测试）。
+- M1-03/M1-04 测试全部使用 `tests/fixtures/sources/` 合成夹具，注入 `httpx.MockTransport` 与假 DNS，禁止在自动测试、开发栈或默认 Worker 中访问真实来源；真实联调只能经 `ALLOW_REAL_PILOT=1` 的 `python -m app.cli.real_pilot`（仅接受上述 4 个批准过的 code，默认 `--max-items 1`），Docker Desktop 出口代理例外还须同时 `--allow-egress-proxy` 与 `ALLOW_DOCKER_DESKTOP_EGRESS_PROXY=1`，默认严格拒绝 `198.18.0.0/15` 与 `2001:2::/48`；联调后必须把 api 容器从 `today-meridian-dev_edge` 断开，恢复仅内部网络。当前 Worker 已注册 `summary.progress` 摘要处理器（默认 stub），但尚未注册真实采集任务处理器。
+- M1-04 已持久化 `events`、`event_categories`、`articles`、`article_versions` 并输出 `PendingProgress`；**不得**写占位摘要或占位 `EventVersion`；新建事件 `current_version_no=0`、`latest_news_at=first_published_at` 为未发布基线，正式进展与 `latest_news_at` 由 M1-05 摘要校验成功后原子推进。M1-04 的后端测试仍全部为合成样本（200 次转载、同城不同地震编号、拟议→通过、拆分与窗口）。
+- M1-05 摘要与预算已实现：默认 `LLM_MODE=stub`（`StubSummaryClient`，不访问网络）；只有显式 `live` 且配置 `LLM_BASE_URL`/`LLM_MODEL`/`LLM_API_KEY` 才会构建 OpenAI 兼容客户端，缺配置立即拒绝；**未获负责人授权不得配置或调用真实模型**。Worker 已注册 `summary.progress` 处理器；`IngestionService` 默认把 `PendingProgress` 幂等入队，受控真实联调 CLI `real_pilot.py` 显式关闭摘要入队。预算默认固定 80 元/月（每账期仅计一次）、实际或月底预测 >120 元告警（等于 120 不告警）、到 150 元或新增预占会达到/超过 150 元即阻止；预占与结算写入 `ops_cost_ledger`，并发由账期咨询锁串行化，月末可对账。当前后端测试 114 项（M1-05 新增 21 项）。
 
 ## 交接要求
 

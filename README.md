@@ -2,7 +2,7 @@
 
 面向亲友小圈层（邀请制）的中文全球热点新闻简报应用：覆盖亚洲、北美与欧洲，按成员时区生成早报、午报与晚报，并坚持在应用内阅读发布方原文。
 
-> 当前进度：**M0-01、M0-02、M1-01、M1-02、M1-03、M1-04 已完成**。页面目前是工程启动页，尚无新闻、账号或推送功能；19 个候选来源已登记，当前 3 个为 `active`（`fed_press_rss`、`cna`、`china_news_service`；采集/全文/摘要/成员分发，图片、离线缓存、公开网址外发与摘要外发关闭），`ec_press_rss` 因详情页为 JS 应用壳已被负责人暂停（`disabled`/`allow_fetch=false`），其余 15 个未批准候选保持 `disabled`；数据库已建立 34 张表、8 个迁移（当前 head `0008_pause_ec_press_rss`）与任务租约队列。M1-03 自动化验收与 4 来源受控真实联调记录见验收/审批文档；M1-04 实现四时间戳、地域筛选、同稿去重/转载链、事件聚类/拆分与统一 24 小时窗口（仅合成样本，后端 93 项测试通过），只持久化事件、报道与正文版本并输出待摘要进展，不写占位摘要或 `EventVersion`；真实 AI 摘要、分发、邮件与推送均未执行；开发默认离线模式。完整路线见 [开发计划](docs/开发计划.md)，技术契约见 [开发设计](docs/开发设计.md)，来源审查材料见 [docs/sources/review.md](docs/sources/review.md)，审批与联调记录见 [docs/sources/approvals.md](docs/sources/approvals.md)。
+> 当前进度：**M0-01、M0-02、M1-01、M1-02、M1-03、M1-04、M1-05 已完成**。页面目前是工程启动页，尚无新闻、账号或推送功能；19 个候选来源已登记，当前 3 个为 `active`（`fed_press_rss`、`cna`、`china_news_service`；采集/全文/摘要/成员分发，图片、离线缓存、公开网址外发与摘要外发关闭），`ec_press_rss` 因详情页为 JS 应用壳已被负责人暂停（`disabled`/`allow_fetch=false`），其余 15 个未批准候选保持 `disabled`；数据库已建立 34 张表、8 个迁移（当前 head `0008_pause_ec_press_rss`）与任务租约队列。M1-03 自动化验收与 4 来源受控真实联调记录见验收/审批文档；M1-04 实现四时间戳、地域筛选、同稿去重/转载链、事件聚类/拆分与统一 24 小时窗口；M1-05 实现同版摘要绑定与缓存、月度全口径预算（固定 80、120 预警、150 熔断）、并发预占与结算，以及摘要 + `EventVersion` + 检索向量原子发布，并注册 Worker `summary.progress` 处理器；M1-05 仅用 stub 与合成样本（后端 114 项测试通过），**未启用真实模型凭据、未执行真实摘要/分发/邮件/推送**；开发默认离线模式。完整路线见 [开发计划](docs/开发计划.md)，技术契约见 [开发设计](docs/开发设计.md)，来源审查材料见 [docs/sources/review.md](docs/sources/review.md)，审批与联调记录见 [docs/sources/approvals.md](docs/sources/approvals.md)。
 
 ## 技术栈与结构
 
@@ -102,7 +102,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1 -Su
 | `FIXED_MONTHLY_CNY` / `BUDGET_WARN_CNY` / `BUDGET_CAP_CNY` | `80` / `120` / `150` | 预算报警与熔断阈值（M1-05 接入） |
 
 - 生产启动前必须替换本地占位凭据、设置真实 `SITE_ADDRESS` 并按阶段启用所需外部服务；`docker-compose.yml` 本身不含密钥。
-- 当前尚未包含真实 AI 摘要、成员分发/推送、账号、阅读或备份逻辑；备份容器在 M4-01 接入。M1-02 已建立 34 张业务表、14 个固定分类、6 个来源模板及租约任务队列；M1-03 已实现来源适配器、SafeHttpClient、RobotsGuard、原子每日配额、正文抽取与审计；M1-04 已实现四时间戳与回源、地域筛选（仅国籍不入选）、URL/原稿编号/SimHash/署名去重与转载链、事件聚类与拆分、实质进展 `PendingProgress` 及统一 24 小时窗口。来源方面：`fed_press_rss`、`cna`、`china_news_service` 为 `active`（`allow_fetch`/`allow_summary`/`allow_distribution=true`、`display_mode=full`；`allow_images`/`allow_offline_cache`/`allow_public_url_share`/`allow_summary_share=false`）；`ec_press_rss` 已暂停为 `disabled`/`allow_fetch=false`（保留历史许可记录，待官方内容接口或受控渲染方案后重新审批）；其余 15 个候选保持 `disabled` 且权限全关。自动测试只用合成夹具；一次性受控真实联调仅经 `ALLOW_REAL_PILOT=1` 的 `app.cli.real_pilot` 执行，完成后已恢复开发 api 容器仅内部网络。M1-04 的 `PendingProgress` 由 M1-05 生成并校验摘要后再原子发布 `EventVersion`，不写占位摘要。
+- 当前尚未执行真实 AI 摘要、成员分发/推送、账号、阅读或备份逻辑；备份容器在 M4-01 接入。M1-02 已建立 34 张业务表、14 个固定分类、6 个来源模板及租约任务队列；M1-03 已实现来源适配器、SafeHttpClient、RobotsGuard、原子每日配额、正文抽取与审计；M1-04 已实现四时间戳与回源、地域筛选（仅国籍不入选）、URL/原稿编号/SimHash/署名去重与转载链、事件聚类与拆分、实质进展 `PendingProgress` 及统一 24 小时窗口；M1-05 已实现同版摘要绑定与缓存复用、摘要校验、月度全口径预算（固定 80/120 预警/150 熔断）、并发预占与结算，以及摘要、`EventVersion` 主引用与检索向量的同事务发布，并注册 Worker `summary.progress` 处理器。来源方面：`fed_press_rss`、`cna`、`china_news_service` 为 `active`（`allow_fetch`/`allow_summary`/`allow_distribution=true`、`display_mode=full`；`allow_images`/`allow_offline_cache`/`allow_public_url_share`/`allow_summary_share=false`）；`ec_press_rss` 已暂停为 `disabled`/`allow_fetch=false`（保留历史许可记录，待官方内容接口或受控渲染方案后重新审批）；其余 15 个候选保持 `disabled` 且权限全关。自动测试只用合成夹具与默认 `LLM_MODE=stub`（不访问真实模型）；一次性受控真实抓取联调仅经 `ALLOW_REAL_PILOT=1` 的 `app.cli.real_pilot` 执行（该 CLI 显式不入队摘要任务），完成后已恢复开发 api 容器仅内部网络。真实模型凭据、真实摘要与真实分发均未启用。
 - 设计资料位于 `docs/`，任务进度与审查事项持续记录在 [进度.md](进度.md)，阶段证据记录在 `docs/acceptance/`。
 
 ## 常用排查

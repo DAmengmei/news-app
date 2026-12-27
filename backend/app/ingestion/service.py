@@ -13,6 +13,7 @@ from urllib.parse import urlsplit, urlunsplit
 from sqlalchemy import case, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.delivery.job_runner import enqueue_job
 from app.db.models.content import RawItem, Source
 from app.ingestion.adapters import build_adapter
 from app.ingestion.adapters.base import BaseAdapter
@@ -87,6 +88,7 @@ class IngestionService:
         adapters: Mapping[str, BaseAdapter] | None = None,
         clock=utcnow,
         timeout_s: float = 15.0,
+        enqueue_summary_jobs: bool = True,
     ) -> None:
         self.session_factory = session_factory
         self._owns_http = http_client is None
@@ -98,6 +100,9 @@ class IngestionService:
         self.dedup = DedupClusterService(session_factory)
         self.clock = clock
         self.timeout_s = timeout_s
+        # M1-05：待摘要进展进入 job_queue，由 Worker 的 summary.progress 处理器消化。
+        # 受控真实联调 CLI 会显式关闭，避免未经批准触发真实摘要流程。
+        self.enqueue_summary_jobs = enqueue_summary_jobs
         self._last_request_at: dict[str, float] = {}
 
     async def aclose(self) -> None:
@@ -949,6 +954,16 @@ class IngestionService:
             now=now,
             article_id=outcome.article_id,
         )
+        if outcome.pending_progress is not None and self.enqueue_summary_jobs:
+            try:
+                await self._enqueue_summary_progress(outcome.pending_progress)
+            except Exception as exc:  # noqa: BLE001 - 采集已成功，摘要任务入队失败需记录
+                logger.warning(
+                    "summary job enqueue failed event=%s version=%s: %s",
+                    outcome.event_id,
+                    outcome.version_id,
+                    type(exc).__name__,
+                )
         return self._make_ingested(
             raw_id,
             item,
@@ -961,6 +976,40 @@ class IngestionService:
             pending_progress=outcome.pending_progress,
             region=outcome.region,
         )
+
+    async def _enqueue_summary_progress(self, pending) -> None:
+        dedup_key = (
+            f"summary.progress:{pending.event_id}:{pending.article_version_id}:"
+            f"{pending.news_at.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}:"
+            f"{pending.stage}"
+        )
+        payload = {
+            "event_id": pending.event_id,
+            "article_id": pending.article_id,
+            "article_version_id": pending.article_version_id,
+            "news_at": pending.news_at.astimezone(timezone.utc).isoformat(),
+            "occurred_at": (
+                pending.occurred_at.astimezone(timezone.utc).isoformat()
+                if pending.occurred_at is not None
+                else None
+            ),
+            "action": pending.action,
+            "action_family": pending.action_family,
+            "stage": pending.stage,
+            "change_note": pending.change_note,
+            "is_initial": pending.is_initial,
+            "region": pending.region,
+            "location_label": pending.location_label,
+        }
+        async with self.session_factory() as session:
+            async with session.begin():
+                await enqueue_job(
+                    session,
+                    job_type="summary.progress",
+                    dedup_key=dedup_key[:128],
+                    payload=payload,
+                    max_attempts=3,
+                )
 
     @staticmethod
     def _index_blocks(blocks: list[dict]) -> list[dict]:

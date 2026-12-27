@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.db.models.content import Article, Event, RawItem, Source
-from app.db.models.ops import OpsCostLedger, SourceHealthLog
+from app.db.models.ops import JobQueue, OpsCostLedger, SourceHealthLog
 from app.ingestion.adapters.gdelt import GdeltAdapter
 from app.ingestion.robots_guard import RobotsGuard
 from app.ingestion.safe_http import SafeHttpClient
@@ -81,6 +81,9 @@ async def session_factory(isolated_test_database_url: str):
                     if event_ids:
                         await session.execute(delete(Event).where(Event.id.in_(event_ids)))
                     await session.execute(delete(Source).where(Source.id.in_(ids)))
+                await session.execute(
+                    delete(JobQueue).where(JobQueue.dedup_key.like("summary.progress:%"))
+                )
                 await session.execute(delete(OpsCostLedger))
         await engine.dispose()
 
