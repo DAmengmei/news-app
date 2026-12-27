@@ -20,6 +20,8 @@
 | `cna` | CNA（亚洲新闻台） | active | true | true | true | full | false | false | false | false | approved_2026-12-27_real_pilot |
 | `china_news_service` | 中国新闻网 | active | true | true | true | full | false | false | false | false | approved_2026-12-27_real_pilot |
 
+> 2026-12-27 追加决定：负责人已决定**暂停 `ec_press_rss` 抓取**（`status=disabled`、`allow_fetch=false`），等待官方内容接口或受控渲染方案后再重新审批；详见第 6 节。表中其余三源继续按本矩阵生效。
+
 - 其余 15 个候选（含原有 6 个核心模板 `gdelt_doc`、`hk_gnmis_rss`、`gov_uk_api`、`usgs_quake`、`nasa_news_rss`、`ecb_press_rss`）继续 `status=disabled`、`owner_decision=pending_review`、全部权限关闭。
 - 本审批不改变 NewsAPI 免费版、卫报开放平台的排除状态，也不改变 GDELT“仅线索、回原发布方重新核权”的限制。
 - 原始书面许可/授权材料由负责人自行保管；仓库只记录负责人确认结论，不包含许可文档或任何凭据。
@@ -82,3 +84,14 @@ docker exec -e ALLOW_REAL_PILOT=1 -e ALLOW_DOCKER_DESKTOP_EGRESS_PROXY=1 \
 - 迁移回退：仅对**空测试库/无引用数据的库**执行 `alembic downgrade 0006_source_quota_day` 删除这四个来源行；开发库已产生 `raw_items`/`source_health_logs` 引用，直接降级会被外键阻止，应使用“禁用来源”方式，不得删除来源而留下悬空引用。
 - 代码回退：回退本次审批/联调提交（含 `real_pilot.py`、`0007_approved_pilot_sources.py`、受控出口例外参数、Crawl-delay 与 `max_items` 支持、测试与文档）；回退后自动测试与默认运行仍保持严格 SSRF 规则和所有来源禁用基线。
 - 审批记录：如需撤销负责人审批，应在 `approvals.md` 追加撤销记录并同步 `registry.csv` 的 `status`、权限列与 `owner_decision`；原始 M0-02 核查记录保持不变。
+
+## 6. 负责人追加决定：暂停 EC Press Corner（2026-12-27）
+
+- 负责人审阅真实联调结果后选择：**暂停 `ec_press_rss` 抓取，等待正文方案**。
+- 执行结果：
+  - `registry.csv`：`ec_press_rss` 的 `status` 改为 `disabled`、`allow_fetch` 改为 `false`，`owner_decision` 记为 `paused_2026-12-27_pending_content_source`；其余已记录的许可列（`allow_summary=true`、`allow_distribution=true`、`display_mode=full`、图片/离线/外发 false）**保留为历史审批记录**，禁用期间不抓取，因此不会用于摘要或分发。
+  - 数据库：迁移 `0008_pause_ec_press_rss` 将 `sources` 中 `ec_press_rss` 置为 `disabled` 且 `allow_fetch=false`（不改动已记录权限与其他来源）。
+  - 当前真实来源状态：`fed_press_rss`、`cna`、`china_news_service` 为 `active`（3 个）；`ec_press_rss` 为 `disabled`（暂停）；其余 15 个候选保持 `disabled` 且八项权限全部关闭。总计 19 个登记候选。
+  - `ec_press_rss` 关闭后不再进行任何真实抓取；本次决定没有新增任何请求。`registry.csv` 中 `ec_press_rss` 的 `notes` 已追加暂停说明。
+- 恢复条件：只有负责人再次明确批准，并确定可获取静态正文的官方接口或受控渲染方案后，才能重新启用（需同步 `registry.csv`、审批记录与数据库迁移；不得直接用 `downgrade 0007` 私自恢复抓取）。
+- 回退：如需撤销“暂停”决定，可在负责人确认后执行 `alembic downgrade 0007_approved_pilot_sources`（仅恢复数据库的 `status=active`/`allow_fetch=true`）并同步 `registry.csv`；仍须重新确认 robots、正文可用性与许可范围。

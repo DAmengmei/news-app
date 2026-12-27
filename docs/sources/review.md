@@ -1,7 +1,7 @@
 # M0-02 来源核查与授权审查材料
 
 > 核查日期：2026-12-27。任务依据：[开发计划](../../开发计划.md) M0-02、[开发设计](../../开发设计.md) 第 4.2 节 sources 与 7.1 节候选来源清单。
-> **当前结论（2026-12-27 更新）：本文件第 1～8 节保留 M0-02 初始核查记录（当时 19 个候选全部 `disabled`、八项权限全部未授权）；负责人随后审查并批准 `fed_press_rss`、`ec_press_rss`、`cna`、`china_news_service` 四个来源进行受控真实联调，权限矩阵、许可确认与联调记录见 [approvals.md](approvals.md)。当前 `registry.csv` 中 4 个为 `active`（仅上述批准权限），其余 15 个保持 `disabled`。**
+> **当前结论（2026-12-27 更新）：本文件第 1～8 节保留 M0-02 初始核查记录（当时 19 个候选全部 `disabled`、八项权限全部未授权）；负责人随后审查并批准 `fed_press_rss`、`ec_press_rss`、`cna`、`china_news_service` 四个来源进行受控真实联调，权限矩阵、许可确认与联调记录见 [approvals.md](approvals.md)。真实联调后发现 `ec_press_rss` 详情页为 JS 应用壳、无法静态抽取正文，负责人决定暂停该来源抓取；当前 `registry.csv` 中 **3 个为 `active`**（`fed_press_rss`、`cna`、`china_news_service`），`ec_press_rss` 为 `disabled`（暂停），其余 15 个未批准候选保持 `disabled`。**
 
 ## 1. 范围、方法与限制
 
@@ -12,7 +12,7 @@
 
 ## 2. 总览
 
-- 候选总数：**19**；M0-02 初始核查时所有行 `status=disabled`、`owner_decision=pending_review`、`display_mode=restricted`、启用数 **0**；2026-12-27 负责人批准后当前启用 4 个（见 [approvals.md](approvals.md)），`registry.csv` 已同步为实际状态。
+- 候选总数：**19**；M0-02 初始核查时所有行 `status=disabled`、`owner_decision=pending_review`、`display_mode=restricted`、启用数 **0**；2026-12-27 负责人批准后曾启用 4 个；随后 `ec_press_rss` 因无静态正文被负责人决定暂停，当前启用 **3** 个（见 [approvals.md](approvals.md)），`registry.csv` 已同步为实际状态。
 - 类型分布：api 5、rss 12、web 2。
 - 地域覆盖（按覆盖地域计，跨地域来源在每个覆盖地域各计一次）：亚洲 7 项、北美 11 项、欧洲 7 项（其中 3 项跨三地；地域按事件发生地/主要影响地筛选，来源覆盖地域不等于可推送地域）。
 - 核查状态：terms_checked 9 项、pending_manual_check 10 项。

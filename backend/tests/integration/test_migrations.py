@@ -68,6 +68,12 @@ APPROVED_SOURCE_CODES = {
     "china_news_service",
 }
 
+ACTIVE_PILOT_SOURCE_CODES = {
+    "fed_press_rss",
+    "cna",
+    "china_news_service",
+}
+
 
 async def _fetch_all(database_url: str, sql: str) -> list:
     engine = create_async_engine(database_url, poolclass=NullPool)
@@ -89,7 +95,7 @@ def test_models_register_exact_design_tables_and_single_migration_head() -> None
     config = Config(str(BACKEND_DIR / "alembic.ini"))
     config.set_main_option("script_location", str(BACKEND_DIR / "migrations"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["0007_approved_pilot_sources"]
+    assert script.get_heads() == ["0008_pause_ec_press_rss"]
 
 
 async def test_upgrade_downgrade_upgrade_in_disposable_test_database(
@@ -106,7 +112,7 @@ async def test_upgrade_downgrade_upgrade_in_disposable_test_database(
     assert DESIGN_TABLES.issubset(actual_tables)
     assert await _fetch_scalar(
         isolated_test_database_url, "SELECT version_num FROM alembic_version"
-    ) == "0007_approved_pilot_sources"
+    ) == "0008_pause_ec_press_rss"
     extensions = {
         row[0]
         for row in await _fetch_all(
@@ -152,8 +158,13 @@ async def test_upgrade_downgrade_upgrade_in_disposable_test_database(
     assert all(row.allow_offline_cache is False for row in template_rows)
     assert all(row.allow_public_url_share is False for row in template_rows)
     assert all(row.allow_summary_share is False for row in template_rows)
-    # 2026-12-27 负责人批准真实联调的四个来源（权限矩阵见 approvals.md）。
-    for row in approved_rows:
+    # 2026-12-27 负责人批准真实联调的四个来源（权限矩阵见 approvals.md）；
+    # 随后负责人决定暂停 ec_press_rss 抓取（0008），等待可用正文方案。
+    active_approved_rows = [
+        row for row in approved_rows if row.code in ACTIVE_PILOT_SOURCE_CODES
+    ]
+    assert len(active_approved_rows) == 3
+    for row in active_approved_rows:
         assert row.status == "active"
         assert row.allow_fetch is True
         assert row.allow_summary is True
@@ -163,12 +174,23 @@ async def test_upgrade_downgrade_upgrade_in_disposable_test_database(
         assert row.allow_offline_cache is False
         assert row.allow_public_url_share is False
         assert row.allow_summary_share is False
+    paused_row = next(row for row in approved_rows if row.code == "ec_press_rss")
+    assert paused_row.status == "disabled"
+    assert paused_row.allow_fetch is False
+    # 已记录的许可矩阵保留，但禁用期间不会被抓取或用于摘要/分发。
+    assert paused_row.allow_summary is True
+    assert paused_row.allow_distribution is True
+    assert paused_row.display_mode == "full"
+    assert paused_row.allow_images is False
+    assert paused_row.allow_offline_cache is False
+    assert paused_row.allow_public_url_share is False
+    assert paused_row.allow_summary_share is False
     assert (
         await _fetch_scalar(
             isolated_test_database_url,
             "SELECT count(*) FROM sources WHERE status = 'active'",
         )
-        == 4
+        == 3
     )
 
     # 2) 完整降级到 base：这是可丢弃的测试库；先清空其他测试可能留下的业务数据，
@@ -213,8 +235,8 @@ async def test_upgrade_downgrade_upgrade_in_disposable_test_database(
             isolated_test_database_url,
             "SELECT count(*) FROM sources WHERE status = 'active'",
         )
-        == 4
+        == 3
     )
     assert await _fetch_scalar(
         isolated_test_database_url, "SELECT version_num FROM alembic_version"
-    ) == "0007_approved_pilot_sources"
+    ) == "0008_pause_ec_press_rss"
