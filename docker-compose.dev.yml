@@ -1,0 +1,54 @@
+# 仅开发/测试使用：本地 HTTPS、内部网络隔离、开发镜像与工具服务。
+name: today-meridian-dev
+
+services:
+  api:
+    build:
+      context: ./backend
+      target: dev
+
+  worker:
+    build:
+      context: ./backend
+      target: dev
+
+  caddy:
+    ports: !override
+      - "127.0.0.1:${DEV_HTTPS_PORT:-8443}:443"
+    volumes: !override
+      - ./deploy/Caddyfile.dev:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null --no-check-certificate https://localhost/api/v1/health/ready || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  frontend-test:
+    profiles: ["tools"]
+    build:
+      context: ./frontend
+      target: test
+    working_dir: /app
+    command: ["npm", "run", "test:unit"]
+    networks:
+      - backend
+
+  e2e:
+    profiles: ["tools"]
+    build:
+      context: ./frontend
+      target: e2e
+    environment:
+      E2E_BASE_URL: https://caddy
+    depends_on:
+      caddy:
+        condition: service_healthy
+    networks:
+      - backend
+
+networks:
+  backend:
+    internal: true

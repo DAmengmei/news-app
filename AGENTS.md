@@ -1,0 +1,43 @@
+# AGENTS 交接约定
+
+## 先读什么
+
+1. 根目录 [进度.md](进度.md)：当前完成项、待验项、负责人审查决定。
+2. [开发计划](docs/开发计划.md) 与对应阶段任务单（`docs/plan/01-采集与摘要.md` … `04-验收与试用.md`）；技术细节查 [开发设计](docs/开发设计.md)。
+3. 产品样刊 `docs/今日经纬_全球热点新闻App设计文档.html`（交互与视觉参考）。
+
+资料目录如不在当前仓库，向负责人确认位置后从原位置读取；文档与代码中不要写死本机绝对路径。
+
+## 目录与边界
+
+- `backend/app/`：FastAPI 应用（`main.py`）、配置（`config.py`）、数据库（`db/`）、API 路由（`api/v1/`）、后续业务模块（`ingestion/`、`services/`、`delivery/`）、`worker_main.py`。
+- `backend/migrations/`：Alembic 环境与版本文件。
+- `backend/tests/`：`unit/` 与 `integration/`；集成测试连接真实 PostgreSQL 的独立测试库。
+- `frontend/src/`：Vue 源码；`frontend/tests/unit/` Vitest；`frontend/tests/e2e/` Playwright。
+- `deploy/`：Caddyfile 与生产脚本；`scripts/verify.ps1`：统一验证入口；`docs/acceptance/M1.md`～`M4.md`：阶段验收记录。
+- `.env` 与 `secrets/` 不入库；`.env.example` 只放变量名、无害占位值与离线默认值。
+
+## 已实测命令（M1-01，2026-12-27）
+
+```powershell
+Copy-Item .env.example .env
+$dc = @('-f', 'docker-compose.yml', '-f', 'docker-compose.dev.yml')
+docker compose @dc config --quiet
+docker compose @dc build
+docker compose @dc up -d --wait postgres
+docker compose @dc run --rm api alembic upgrade head
+docker compose @dc up -d --wait
+./scripts/verify.ps1 -Suite all
+```
+
+- 本机默认执行策略会拦截 `.ps1`：用 `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` 后再调用 `./scripts/verify.ps1`，或使用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1 -Suite ...`。不要改动机器级策略。
+- 依赖与测试全部在容器内完成：`backend`（Python 3.12、uv 0.8.22、pytest）、`frontend`（Node 22、vue-tsc、Vitest、Vite 6）、`e2e`（Playwright 1.66.1 Chromium）。宿主机无需 Node/Python 安装项目依赖；本机 `npm.ps1` 受执行策略限制，若确需在宿主机调用请用 `npm.cmd`。
+- 隔离项目：开发 `today-meridian-dev`；后端测试 `today-meridian-test`（独立卷，`TEST_DATABASE_URL` → `jw_test`）；前端工具 `today-meridian-tools`；E2E `today-meridian-e2e`（端口 18443，自动清理）。
+
+## 交接要求
+
+- 每完成一项任务：更新 [进度.md](进度.md) 与对应 `docs/acceptance/M*.md`（任务编号、版本/工作区状态、环境、命令、预期与实际、通过/失败/待验、脱敏证据、回退步骤），只勾选有证据的验收框；然后停下向负责人汇报，等待确认后再继续下一任务。
+- 需要负责人决定/授权的事项先提问并停下：真实来源启用、真实模型/邮件/推送凭据、域名与备份材料、真机验证、上线发布；未确认前来源保持 `disabled`，默认离线模式不变。
+- 保护工作区：只暂存明确属于当前任务的文件。当前工作区可能出现 JetBrains `.idea/` 文件（用户环境自动生成），不要提交、删除或覆盖。不要修改 `docs/开发设计.md`、产品 HTML 样刊与未涉及的任务单。
+- 迁移/模型变更必须附升级与回退验证；测试库守卫（`app/db/guard.py` 与 `scripts/verify.ps1`）不得绕过；不得将测试版次、合成样本或真实凭据写入生产。
+- 保持契约：`/api/v1` 前缀、统一响应包装、应用内阅读原文（无外跳）、严格 24 小时窗口、共享内容与个人数据隔离、预算 120 元预警 / 150 元熔断。
