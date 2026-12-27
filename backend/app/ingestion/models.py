@@ -69,3 +69,29 @@ class FetchResult:
     items: list[IngestedItem] = field(default_factory=list)
     error: str | None = None
     list_http_status: int | None = None
+
+
+@dataclass(slots=True)
+class RecheckOutcome:
+    """单篇报道同址复查结果。"""
+
+    article_id: int
+    status: str
+    http_status: int | None = None
+    old_version_no: int | None = None
+    new_version_no: int | None = None
+    event_version_id: int | None = None
+    detail: str | None = None
+
+
+@dataclass(slots=True)
+class RecheckResult:
+    """一批同址复查的汇总。"""
+
+    checked: int = 0
+    not_modified: int = 0
+    updated: int = 0
+    retracted: int = 0
+    failed: int = 0
+    skipped: int = 0
+    items: list[RecheckOutcome] = field(default_factory=list)

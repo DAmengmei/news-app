@@ -10,20 +10,34 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, urlunsplit
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.delivery.job_runner import enqueue_job
-from app.db.models.content import RawItem, Source
+from app.db.models.content import Article, ArticleVersion, RawItem, Source
+from app.db.models.user import Bookmark
 from app.ingestion.adapters import build_adapter
 from app.ingestion.adapters.base import BaseAdapter
 from app.ingestion.adapters.web_extractor import ContentExtractor
 from app.ingestion.dedup_cluster import (
     DedupClusterService,
     ExtractedArticle,
+    body_text_hash,
+    compute_simhash,
     infer_original_lang,
 )
-from app.ingestion.models import FetchResult, IngestedItem, ListItem
+from app.ingestion.models import (
+    FetchResult,
+    IngestedItem,
+    ListItem,
+    RecheckOutcome,
+    RecheckResult,
+)
+from app.ingestion.retraction_sync import (
+    RetractionSyncService,
+    detect_correction_markers,
+    detect_retraction_notice,
+)
 from app.ingestion.robots_guard import RobotsGuard
 from app.ingestion.safe_http import (
     BlockedRequestError,
@@ -89,6 +103,7 @@ class IngestionService:
         clock=utcnow,
         timeout_s: float = 15.0,
         enqueue_summary_jobs: bool = True,
+        retraction_sync: RetractionSyncService | None = None,
     ) -> None:
         self.session_factory = session_factory
         self._owns_http = http_client is None
@@ -103,7 +118,18 @@ class IngestionService:
         # M1-05：待摘要进展进入 job_queue，由 Worker 的 summary.progress 处理器消化。
         # 受控真实联调 CLI 会显式关闭，避免未经批准触发真实摘要流程。
         self.enqueue_summary_jobs = enqueue_summary_jobs
+        self._retraction_sync = retraction_sync
         self._last_request_at: dict[str, float] = {}
+
+    @property
+    def retraction_sync(self) -> RetractionSyncService:
+        if self._retraction_sync is None:
+            from app.config import get_settings
+
+            self._retraction_sync = RetractionSyncService(
+                self.session_factory, settings=get_settings()
+            )
+        return self._retraction_sync
 
     async def aclose(self) -> None:
         if self._owns_http:
@@ -834,6 +860,8 @@ class IngestionService:
             blocks,
             now,
             page=extract_page_metadata(body_response.text),
+            http_etag=body_response.headers.get("etag"),
+            http_last_modified=body_response.headers.get("last-modified"),
         )
         return ingested, None, None
 
@@ -845,6 +873,8 @@ class IngestionService:
         now: datetime,
         *,
         page,
+        http_etag: str | None = None,
+        http_last_modified: str | None = None,
     ) -> IngestedItem:
         """解析四时间戳、筛选地域并持久化事件/报道/正文版本（M1-04）。"""
         raw_meta = build_raw_metadata(
@@ -927,6 +957,8 @@ class IngestionService:
             page_impact_locations=(
                 list(page.impact_locations) if page is not None else []
             ),
+            http_etag=http_etag,
+            http_last_modified=http_last_modified,
         )
         outcome = await self.dedup.ingest_article(extracted)
         if outcome.raw_status == "skipped_region":
@@ -1276,3 +1308,422 @@ class IngestionService:
                         ref_id=ref_id,
                         now=now,
                     )
+
+    # ── M1-06 同址复查、更正与撤回 ──────────────────────────────────────
+    async def _mark_rechecked(
+        self,
+        article_id: int,
+        now: datetime,
+        *,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        extend_recheck: bool = False,
+    ) -> None:
+        async with self.session_factory() as session:
+            async with session.begin():
+                article = await session.get(Article, article_id)
+                if article is None:
+                    return
+                article.last_rechecked_at = now
+                if etag:
+                    article.http_etag = etag[:128]
+                if last_modified:
+                    article.http_last_modified = last_modified[:64]
+                if extend_recheck:
+                    target = now + timedelta(hours=72)
+                    if article.recheck_until is None or article.recheck_until < target:
+                        article.recheck_until = target
+
+    async def recheck_article(
+        self, article_id: int, *, now: datetime | None = None
+    ) -> RecheckOutcome:
+        moment = (now or self.clock()).astimezone(timezone.utc)
+        async with self.session_factory() as session:
+            async with session.begin():
+                article = await session.get(Article, article_id)
+                if article is None:
+                    return RecheckOutcome(article_id, "not_found", detail="article_not_found")
+                source = await session.get(Source, int(article.source_id))
+                version = (
+                    await session.execute(
+                        select(ArticleVersion).where(
+                            ArticleVersion.article_id == article.id,
+                            ArticleVersion.version_no == article.current_version_no,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if version is None:
+                    return RecheckOutcome(
+                        article_id, "failed", detail="current_version_missing"
+                    )
+                if (
+                    article.display_status != "full"
+                    or source is None
+                    or source.status != "active"
+                    or not source.allow_fetch
+                ):
+                    return RecheckOutcome(
+                        article_id, "skipped", detail="source_or_article_not_active"
+                    )
+                bookmarked = (
+                    await session.scalar(
+                        select(Bookmark.id)
+                        .where(Bookmark.event_id == article.event_id)
+                        .limit(1)
+                    )
+                ) is not None
+                canonical_url = article.canonical_url
+                base_domain = source.base_domain
+                allowed_paths = list(source.allowed_paths or [])
+                conditional: dict[str, str] = {}
+                if article.http_etag:
+                    conditional["If-None-Match"] = article.http_etag
+                if article.http_last_modified:
+                    conditional["If-Modified-Since"] = article.http_last_modified
+        try:
+            async with self.session_factory() as quota_session:
+                async with quota_session.begin():
+                    await consume_source_quota(
+                        quota_session, int(source.id), now=moment
+                    )
+        except QuotaExhaustedError as exc:
+            await self._pause_source_for_quota(int(source.id), moment, detail=str(exc))
+            return RecheckOutcome(article_id, "skipped", detail="quota_exhausted")
+        except SourceNotFetchableError as exc:
+            return RecheckOutcome(article_id, "skipped", detail=str(exc))
+
+        started = time.perf_counter()
+        try:
+            await self._wait_for_crawl_delay(canonical_url)
+            response = await self.http.safe_get(
+                canonical_url,
+                [base_domain],
+                allowed_paths=allowed_paths or None,
+                robots_guard=self.robots,
+                headers=conditional or None,
+                timeout_s=self.timeout_s,
+            )
+        except RobotsDisallowedError as exc:
+            await self._pause_source_for_policy(
+                int(source.id),
+                moment,
+                detail=str(exc),
+                latency_ms=int((time.perf_counter() - started) * 1000),
+            )
+            return RecheckOutcome(article_id, "failed", detail=str(exc))
+        except SafeHttpError as exc:
+            await self._record_body_attempt(
+                int(source.id),
+                moment,
+                event_type="fetch_fail",
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                http_status=None,
+                detail=str(exc)[:200],
+                ref_id=hash_raw_url(canonical_url),
+                charge=not isinstance(exc, BlockedRequestError),
+            )
+            return RecheckOutcome(article_id, "failed", detail=str(exc))
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        new_etag = response.headers.get("etag")
+        new_last_modified = response.headers.get("last-modified")
+        ref_id = hash_raw_url(canonical_url)
+
+        if response.status_code == 304:
+            await self._record_body_attempt(
+                int(source.id),
+                moment,
+                event_type="fetch_body_ok",
+                latency_ms=latency_ms,
+                http_status=304,
+                detail="not_modified_304",
+                ref_id=ref_id,
+                charge=True,
+            )
+            await self._mark_rechecked(
+                article_id,
+                moment,
+                etag=new_etag,
+                last_modified=new_last_modified,
+                extend_recheck=bookmarked,
+            )
+            return RecheckOutcome(
+                article_id,
+                "not_modified",
+                http_status=304,
+                old_version_no=int(version.version_no),
+                new_version_no=int(version.version_no),
+            )
+        if response.status_code in {404, 410}:
+            await self._record_body_attempt(
+                int(source.id),
+                moment,
+                event_type="article_load_fail",
+                latency_ms=latency_ms,
+                http_status=response.status_code,
+                detail=f"retracted_http_{response.status_code}",
+                ref_id=ref_id,
+                charge=True,
+            )
+            outcome = await self.retraction_sync.mark_retracted(
+                article_id, f"http_{response.status_code}", now=moment
+            )
+            return RecheckOutcome(
+                article_id,
+                "retracted",
+                http_status=response.status_code,
+                old_version_no=int(version.version_no),
+                detail=outcome.status,
+            )
+        if response.status_code >= 400:
+            await self._record_body_attempt(
+                int(source.id),
+                moment,
+                event_type="fetch_fail",
+                latency_ms=latency_ms,
+                http_status=response.status_code,
+                detail=f"http_{response.status_code}",
+                ref_id=ref_id,
+                charge=True,
+            )
+            return RecheckOutcome(
+                article_id,
+                "failed",
+                http_status=response.status_code,
+                detail=f"http_{response.status_code}",
+            )
+
+        extraction = self.extractor.analyse_html(
+            response.text,
+            allow_images=bool(source.allow_images),
+            base_url=response.url,
+        )
+        page_meta = extract_page_metadata(response.text)
+        blocks = self._index_blocks(extraction.blocks)
+        blocks_text = "\n".join(
+            str(block.get("text") or "") for block in blocks if block.get("text")
+        )
+        detection_text = "\n".join(
+            part for part in (page_meta.headline or "", blocks_text) if part
+        )
+        if not detection_text:
+            detection_text = response.text[:4000]
+        retraction_notice = detect_retraction_notice(detection_text)
+        if retraction_notice:
+            await self._record_body_attempt(
+                int(source.id),
+                moment,
+                event_type="fetch_body_ok",
+                latency_ms=latency_ms,
+                http_status=response.status_code,
+                detail=f"retraction_notice:{retraction_notice}"[:200],
+                ref_id=ref_id,
+                charge=True,
+            )
+            outcome = await self.retraction_sync.mark_retracted(
+                article_id, retraction_notice, now=moment
+            )
+            return RecheckOutcome(
+                article_id,
+                "retracted",
+                http_status=response.status_code,
+                old_version_no=int(version.version_no),
+                detail=outcome.status,
+            )
+        if (
+            extraction.access_barrier
+            or extraction.third_party_exception
+            or not extraction.blocks
+        ):
+            detail = (
+                f"access_barrier:{extraction.access_barrier}"
+                if extraction.access_barrier
+                else "third_party_exception" if extraction.third_party_exception else "empty_content"
+            )
+            await self._record_body_attempt(
+                int(source.id),
+                moment,
+                event_type="article_load_fail",
+                latency_ms=latency_ms,
+                http_status=response.status_code,
+                detail=detail[:200],
+                ref_id=ref_id,
+                charge=True,
+            )
+            await self._mark_rechecked(
+                article_id, moment, etag=new_etag, last_modified=new_last_modified
+            )
+            return RecheckOutcome(
+                article_id,
+                "failed",
+                http_status=response.status_code,
+                detail=detail,
+            )
+
+        new_hash = body_text_hash(blocks)
+        correction_flag, is_major, note = detect_correction_markers(detection_text)
+        if new_hash is None:
+            await self._mark_rechecked(article_id, moment)
+            return RecheckOutcome(
+                article_id,
+                "failed",
+                http_status=response.status_code,
+                detail="empty_extracted_body",
+            )
+        if new_hash == version.body_text_hash and not correction_flag:
+            await self._record_body_attempt(
+                int(source.id),
+                moment,
+                event_type="fetch_body_ok",
+                latency_ms=latency_ms,
+                http_status=response.status_code,
+                detail="recheck_unchanged",
+                ref_id=ref_id,
+                charge=True,
+            )
+            await self._mark_rechecked(
+                article_id,
+                moment,
+                etag=new_etag,
+                last_modified=new_last_modified,
+                extend_recheck=bookmarked,
+            )
+            return RecheckOutcome(
+                article_id,
+                "unchanged",
+                http_status=response.status_code,
+                old_version_no=int(version.version_no),
+                new_version_no=int(version.version_no),
+            )
+
+        from app.ingestion.timestamp_resolver import parse_time_field
+
+        modified_field = parse_time_field(
+            page_meta.modified_raw, default_tz=source.default_timezone
+        )
+        correction_note = "重大更正" if is_major else (note or "发布方更正")
+        async with self.session_factory() as session:
+            async with session.begin():
+                article = await session.get(Article, article_id)
+                if article is None or article.display_status != "full":
+                    return RecheckOutcome(article_id, "failed", detail="article_changed_during_recheck")
+                previous_version = (
+                    await session.execute(
+                        select(ArticleVersion).where(
+                            ArticleVersion.article_id == article.id,
+                            ArticleVersion.version_no == article.current_version_no,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if previous_version is None:
+                    return RecheckOutcome(article_id, "failed", detail="current_version_missing")
+                old_version_no = int(previous_version.version_no)
+                new_version_no = old_version_no + 1
+                new_version = ArticleVersion(
+                    article_id=article.id,
+                    version_no=new_version_no,
+                    title_original=(
+                        (page_meta.headline or previous_version.title_original or "(untitled)")[:2000]
+                    ),
+                    author=previous_version.author,
+                    body_blocks_json=blocks,
+                    body_text_hash=new_hash,
+                    source_modified_at=modified_field.value,
+                    license_snapshot=dict(previous_version.license_snapshot or {}),
+                    is_correction=True,
+                    corrected_at=moment,
+                    correction_note=correction_note,
+                    created_at=moment,
+                )
+                session.add(new_version)
+                await session.flush()
+                new_version_id = int(new_version.id)
+                article.current_version_no = new_version_no
+                article.content_simhash = compute_simhash(blocks)
+                article.last_rechecked_at = moment
+                if new_etag:
+                    article.http_etag = new_etag[:128]
+                if new_last_modified:
+                    article.http_last_modified = new_last_modified[:64]
+                target_recheck = moment + timedelta(hours=72)
+                if article.recheck_until is None or article.recheck_until < target_recheck:
+                    article.recheck_until = target_recheck
+        await self._record_body_attempt(
+            int(source.id),
+            moment,
+            event_type="fetch_body_ok",
+            latency_ms=latency_ms,
+            http_status=response.status_code,
+            detail=f"body_changed:v{old_version_no}->v{new_version_no}",
+            ref_id=ref_id,
+            charge=True,
+        )
+        correction_outcome = await self.retraction_sync.handle_correction(
+            article_id,
+            new_version_id,
+            bool(is_major),
+            now=moment,
+            correction_note=correction_note,
+        )
+        return RecheckOutcome(
+            article_id,
+            "corrected" if correction_outcome.status == "corrected" else "correction_summary_failed",
+            http_status=response.status_code,
+            old_version_no=old_version_no,
+            new_version_no=new_version_no,
+            event_version_id=correction_outcome.event_version_id,
+            detail=correction_outcome.reason,
+        )
+
+    async def recheck_existing_articles(
+        self,
+        *,
+        now: datetime | None = None,
+        batch_size: int = 50,
+        article_ids: list[int] | None = None,
+    ) -> RecheckResult:
+        moment = (now or self.clock()).astimezone(timezone.utc)
+        async with self.session_factory() as session:
+            statement = (
+                select(Article.id)
+                .join(Source, Source.id == Article.source_id)
+                .where(
+                    Article.display_status == "full",
+                    Source.status == "active",
+                    Source.allow_fetch.is_(True),
+                )
+            )
+            if article_ids is not None:
+                statement = statement.where(Article.id.in_(article_ids))
+            else:
+                statement = statement.where(
+                    or_(
+                        Article.recheck_until >= moment,
+                        exists().where(Bookmark.event_id == Article.event_id),
+                    ),
+                    or_(
+                        Article.last_rechecked_at.is_(None),
+                        Article.last_rechecked_at < moment - timedelta(minutes=30),
+                    ),
+                )
+            ids = (
+                await session.execute(
+                    statement.order_by(Article.recheck_until.asc(), Article.id.asc())
+                    .limit(max(1, int(batch_size)))
+                )
+            ).scalars().all()
+        result = RecheckResult()
+        for article_id in ids:
+            outcome = await self.recheck_article(int(article_id), now=moment)
+            result.items.append(outcome)
+            result.checked += 1
+            if outcome.status in {"not_modified", "unchanged"}:
+                result.not_modified += 1
+            elif outcome.status in {"corrected", "correction_summary_failed"}:
+                result.updated += 1
+            elif outcome.status == "retracted":
+                result.retracted += 1
+            elif outcome.status in {"skipped", "not_found"}:
+                result.skipped += 1
+            else:
+                result.failed += 1
+        return result

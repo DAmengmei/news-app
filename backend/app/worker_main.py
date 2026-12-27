@@ -96,10 +96,43 @@ async def _handle_summary_progress(lease: JobLease, context: JobContext) -> None
     )
 
 
+async def _handle_recheck_articles(lease: JobLease, context: JobContext) -> None:
+    """同址复查任务：真实网络复查须显式设置 ALLOW_WORKER_RECHECK=1。"""
+    if os.environ.get("ALLOW_WORKER_RECHECK") != "1":
+        raise PermanentJobError(
+            "recheck_requires_explicit_ALLOW_WORKER_RECHECK=1"
+        )
+    from app.ingestion.retraction_sync import RetractionSyncService
+    from app.ingestion.service import IngestionService
+
+    service = IngestionService(
+        context.session_factory,
+        retraction_sync=RetractionSyncService(
+            context.session_factory, settings=context.settings
+        ),
+    )
+    try:
+        result = await service.recheck_existing_articles(
+            now=datetime.now(timezone.utc),
+            batch_size=int(lease.payload.get("batch_size", 50)),
+        )
+    finally:
+        await service.aclose()
+    logger.info(
+        "recheck.articles job %s checked=%s updated=%s retracted=%s failed=%s",
+        lease.id,
+        result.checked,
+        result.updated,
+        result.retracted,
+        result.failed,
+    )
+
+
 # 后续任务在此注册真实的采集/编排/投递处理器；未知 job_type 会被安全标记为失败。
 JOB_HANDLERS: dict[str, JobHandler] = {
     "system.noop": _handle_system_noop,
     "summary.progress": _handle_summary_progress,
+    "recheck.articles": _handle_recheck_articles,
 }
 
 

@@ -78,3 +78,15 @@ def skip_reason_for_region(
     if has_nationality_hint(title, metadata) or has_nationality_hint(body_text, metadata):
         return "region:nationality_only"
     return "region:no_target_location"
+
+
+def is_article_content_available(display_status: str | None) -> bool:
+    """报道是否允许向成员展示正文；撤回/不可用/受限均不再展示。"""
+    return display_status in {"full", "excerpt"}
+
+
+def is_event_publicly_visible(
+    event_status: str | None, has_eligible_event_version: bool
+) -> bool:
+    """事件在更正/撤回后的可见性：已撤回事件仅保留说明，不再作为新闻条目展示。"""
+    return event_status != "retracted" and bool(has_eligible_event_version)

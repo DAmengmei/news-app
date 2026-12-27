@@ -593,6 +593,8 @@ class ExtractedArticle:
     license_snapshot: dict[str, Any] = field(default_factory=dict)
     page_location: str | None = None
     page_impact_locations: list[str] = field(default_factory=list)
+    http_etag: str | None = None
+    http_last_modified: str | None = None
 
 
 @dataclass(slots=True)
@@ -1171,6 +1173,13 @@ class DedupClusterService:
             published_tz_offset=extracted.published_tz_offset,
             published_precision=extracted.published_precision,
             fetched_at=extracted.fetched_at.astimezone(UTC),
+            recheck_until=extracted.published_at.astimezone(UTC) + timedelta(hours=72),
+            http_etag=(extracted.http_etag[:128] if extracted.http_etag else None),
+            http_last_modified=(
+                extracted.http_last_modified[:64]
+                if extracted.http_last_modified
+                else None
+            ),
             current_version_no=1,
             display_status=extracted.display_status,
         )
