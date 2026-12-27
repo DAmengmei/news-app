@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
+import subprocess
+from pathlib import Path
 
 import asyncpg
 import pytest
@@ -10,6 +14,32 @@ from sqlalchemy.engine import make_url
 
 from app.config import Settings, get_settings
 from app.db.guard import assert_safe_test_database
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+
+
+def run_alembic_or_raise(*args: str, database_url: str) -> subprocess.CompletedProcess[str]:
+    """对指定测试库运行 Alembic CLI（子进程，避免与 pytest 事件循环冲突）。"""
+    executable = shutil.which("alembic")
+    if not executable:
+        raise RuntimeError("alembic executable not found in PATH")
+    env = os.environ.copy()
+    env["DATABASE_URL"] = database_url
+    env["PYTHONUNBUFFERED"] = "1"
+    completed = subprocess.run(
+        [executable, *args],
+        cwd=str(BACKEND_DIR),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"alembic {' '.join(args)} failed ({completed.returncode})\n"
+            f"STDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
+        )
+    return completed
 
 
 @pytest.fixture(scope="session")
@@ -45,16 +75,38 @@ async def _ensure_test_database(url: str, database_name: str) -> None:
         await connection.close()
 
 
-@pytest.fixture(scope="session")
-def isolated_test_database_url(
+@pytest.fixture(scope="session", autouse=True)
+def _prepare_test_database(
     test_settings: Settings,
     _guard_test_database: None,
 ) -> str:
-    """返回已创建的独立测试库连接串；仅在 *_test 库上执行。"""
+    """创建独立测试库并迁移到 head；仅对 *_test 库执行。"""
     assert test_settings.test_database_url is not None
     database_name = assert_safe_test_database(
         test_settings.test_database_url,
         test_settings.database_url,
     )
     asyncio.run(_ensure_test_database(test_settings.test_database_url, database_name))
+    run_alembic_or_raise("upgrade", "head", database_url=test_settings.test_database_url)
     return test_settings.test_database_url
+
+
+@pytest.fixture(scope="session")
+def isolated_test_database_url(
+    test_settings: Settings,
+    _prepare_test_database: str,
+) -> str:
+    assert test_settings.test_database_url is not None
+    return test_settings.test_database_url
+
+
+@pytest.fixture(scope="session")
+def run_test_alembic(test_settings: Settings):
+    def _run(*args: str) -> subprocess.CompletedProcess[str]:
+        assert test_settings.test_database_url is not None
+        return run_alembic_or_raise(
+            *args,
+            database_url=test_settings.test_database_url,
+        )
+
+    return _run

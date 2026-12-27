@@ -1,4 +1,4 @@
-"""独立 Worker 进程：M1-01 只写心跳并支持优雅停止。"""
+"""独立 Worker 进程：写心跳、抢占租约任务并支持优雅停止。"""
 
 from __future__ import annotations
 
@@ -7,12 +7,15 @@ import json
 import logging
 import os
 import signal
+import socket
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from app.config import Settings, get_settings
+from app.db.session import Database
+from app.delivery.job_runner import JobContext, JobHandler, JobLease, process_due_jobs
 from app.logging_setup import configure_logging
 
 logger = logging.getLogger("jw.worker")
@@ -45,9 +48,20 @@ def write_heartbeat(path: Path, *, interval_seconds: float) -> None:
         raise
 
 
+async def _handle_system_noop(lease: JobLease, context: JobContext) -> None:
+    logger.info("system.noop job %s completed by %s", lease.id, context.worker_id)
+
+
+# 后续任务在此注册真实的采集/编排/投递处理器；未知 job_type 会被安全标记为失败。
+JOB_HANDLERS: dict[str, JobHandler] = {"system.noop": _handle_system_noop}
+
+
 async def run_worker(
     settings: Settings | None = None,
     stop_event: asyncio.Event | None = None,
+    *,
+    database: Database | None = None,
+    enable_jobs: bool = True,
 ) -> None:
     settings = settings or get_settings()
     stop = stop_event or asyncio.Event()
@@ -61,12 +75,33 @@ async def run_worker(
                 # Windows 事件循环不支持 add_signal_handler
                 pass
 
+    owns_database = False
+    db = database
+    if enable_jobs and db is None:
+        db = Database(
+            settings.database_url,
+            probe_timeout_seconds=settings.db_probe_timeout_seconds,
+        )
+        owns_database = True
+
+    worker_id = f"worker-{socket.gethostname()}-{os.getpid()}"
+    context = (
+        JobContext(
+            settings=settings,
+            session_factory=db.session_factory,
+            worker_id=worker_id,
+        )
+        if db is not None
+        else None
+    )
+
     heartbeat_path = Path(settings.worker_heartbeat_file)
     logger.info(
-        "worker started env=%s source_mode=%s llm_mode=%s",
+        "worker started env=%s source_mode=%s llm_mode=%s jobs_enabled=%s",
         settings.app_env,
         settings.source_mode,
         settings.llm_mode,
+        db is not None,
     )
     try:
         while not stop.is_set():
@@ -75,14 +110,32 @@ async def run_worker(
                 interval_seconds=settings.worker_heartbeat_seconds,
             )
             logger.debug("worker heartbeat written to %s", heartbeat_path)
+            if db is not None and context is not None and not stop.is_set():
+                try:
+                    await process_due_jobs(
+                        db.session_factory,
+                        worker_id=worker_id,
+                        handlers=JOB_HANDLERS,
+                        context=context,
+                        max_jobs=settings.worker_jobs_per_poll,
+                        lease_seconds=settings.worker_lease_seconds,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 数据库短暂异常不应杀死 Worker
+                    logger.warning("job poll failed: %s", type(exc).__name__)
+
+            wait_seconds = settings.worker_heartbeat_seconds
+            if db is not None:
+                wait_seconds = min(wait_seconds, settings.worker_poll_seconds)
             try:
                 await asyncio.wait_for(
                     stop.wait(),
-                    timeout=settings.worker_heartbeat_seconds,
+                    timeout=wait_seconds,
                 )
             except asyncio.TimeoutError:
                 pass
     finally:
+        if owns_database and db is not None:
+            await db.dispose()
         logger.info("worker stopped")
 
 

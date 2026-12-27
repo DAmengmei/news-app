@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     worker_heartbeat_seconds: float = Field(default=5.0, gt=0, le=300)
     worker_heartbeat_stale_seconds: float = Field(default=15.0, gt=0)
     worker_heartbeat_file: str = "/tmp/jw-worker-heartbeat"
+    worker_poll_seconds: float = Field(default=1.0, gt=0, le=60)
+    worker_lease_seconds: float = Field(default=60.0, gt=0, le=3600)
+    worker_jobs_per_poll: int = Field(default=20, ge=1, le=500)
 
 
 @lru_cache

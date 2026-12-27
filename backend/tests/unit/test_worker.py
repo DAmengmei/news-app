@@ -28,7 +28,9 @@ async def test_worker_writes_heartbeat_and_stops_cleanly(tmp_path) -> None:
         }
     )
     stop = asyncio.Event()
-    task = asyncio.create_task(run_worker(settings, stop_event=stop))
+    task = asyncio.create_task(
+        run_worker(settings, stop_event=stop, enable_jobs=False)
+    )
     try:
         for _ in range(40):
             if heartbeat.exists():

@@ -12,9 +12,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.config import get_settings
 from app.db.base import Base
-
-# M1-02 起在此导入 ORM 模型，确保 Base.metadata 完整。
-# from app.db.models import content, edition, ops, user  # noqa: F401
+from app.db import models  # noqa: F401  # 导入即注册全部 ORM 表到 Base.metadata
 
 config = context.config
 
