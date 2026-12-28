@@ -44,8 +44,12 @@ describe('Welcome page', () => {
     expect(wrapper.get('[role="status"]').attributes('data-status')).toBe('ready')
     expect(wrapper.get('[role="status"]').text()).toContain('服务已就绪')
     expect(findRetry(wrapper)).toBeUndefined()
-    expect(wrapper.text()).toContain('邀请注册（暂未开放）')
-    expect(wrapper.findComponent(RouterLinkStub).props('to')).toBe('/login')
+    expect(wrapper.text()).toContain('输入邀请码注册')
+    const linkTargets = wrapper
+      .findAllComponents(RouterLinkStub)
+      .map((link) => link.props('to'))
+    expect(linkTargets).toContain('/login')
+    expect(linkTargets).toContain('/register')
     wrapper.unmount()
   })
 

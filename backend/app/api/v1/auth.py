@@ -15,13 +15,22 @@ from app.api.deps import (
     set_anon_csrf_cookie,
     set_session_cookie,
     verify_public_csrf,
+    verify_public_or_session_csrf,
 )
 from app.db.session import get_session
-from app.schemas.auth import LoginRequest, TotpLoginRequest
-from app.schemas.common import json_ok
+from app.schemas.auth import (
+    ForgotPasswordRequest,
+    LoginRequest,
+    RegisterCompleteRequest,
+    RegisterStartRequest,
+    RegisterVerifyRequest,
+    ResetPasswordConfirmRequest,
+    TotpLoginRequest,
+)
+from app.schemas.common import ApiError, json_ok
 from app.schemas.me import user_public_data
 from app.security.csrf import issue_anonymous_csrf
-from app.services.auth_service import AuthContext, utcnow
+from app.services.auth_service import AuthContext, ip_prefix, utcnow
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -70,6 +79,139 @@ async def get_csrf(request: Request, session: AsyncSession = Depends(get_session
     )
     set_anon_csrf_cookie(response, settings, cookie_value, ttl)
     return response
+
+
+@router.get("/invites/{code}/check")
+async def invite_check(
+    code: str,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    available = await request.app.state.invite_service.is_available(session, code)
+    return json_ok({"available": bool(available)})
+
+
+@router.post("/register/start", dependencies=[Depends(verify_public_csrf)])
+async def register_start(
+    payload: RegisterStartRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    result = await request.app.state.verification_service.register_start(
+        session,
+        invite_code=payload.invite_code,
+        email=payload.email,
+        accepted_terms=payload.accepted_terms,
+        ip_value=client_ip(request),
+        now=datetime.now(timezone.utc),
+    )
+    await session.commit()
+    return json_ok(result)
+
+
+@router.post("/register/verify", dependencies=[Depends(verify_public_csrf)])
+async def register_verify(
+    payload: RegisterVerifyRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        result = await request.app.state.verification_service.register_verify(
+            session,
+            email=payload.email,
+            otp_code=payload.otp_code,
+            now=datetime.now(timezone.utc),
+        )
+    except ApiError as exc:
+        # 失败次数、验证码作废等状态需要在返回错误前持久化。
+        if exc.code == "OTP_INVALID":
+            await session.commit()
+        raise
+    await session.commit()
+    return json_ok(result)
+
+
+@router.post("/register/complete", dependencies=[Depends(verify_public_csrf)])
+async def register_complete(
+    payload: RegisterCompleteRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    settings = request.app.state.settings
+    bundle = await request.app.state.auth_service.complete_registration(
+        session,
+        invite_code=payload.invite_code,
+        register_ticket=payload.register_ticket,
+        password=payload.password,
+        password_confirm=payload.password_confirm,
+        device_name=payload.device_name,
+        device_type=payload.device_type,
+        user_agent=request.headers.get("user-agent"),
+        ip_prefix_value=ip_prefix(client_ip(request)),
+        now=datetime.now(timezone.utc),
+    )
+    await session.commit()
+    response = json_ok(
+        {
+            "status": "authenticated",
+            "user": user_public_data(bundle.user),
+            "csrf_token": bundle.csrf_token,
+            "keep_logged_in": False,
+            "expires_at": _iso(bundle.expires_at),
+        }
+    )
+    set_session_cookie(response, settings, bundle)
+    clear_anon_csrf_cookie(response, settings)
+    return response
+
+
+@router.post("/password/forgot", dependencies=[Depends(verify_public_or_session_csrf)])
+async def forgot_password(
+    payload: ForgotPasswordRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    result = await request.app.state.verification_service.request_password_reset(
+        session,
+        email=payload.email,
+        ip_value=client_ip(request),
+        now=datetime.now(timezone.utc),
+    )
+    await session.commit()
+    return json_ok(result)
+
+
+@router.get("/password/reset/verify")
+async def verify_password_reset(
+    request: Request,
+    token: str = "",
+    session: AsyncSession = Depends(get_session),
+):
+    result = await request.app.state.verification_service.verify_password_reset_token(
+        session,
+        token=token,
+        now=datetime.now(timezone.utc),
+    )
+    return json_ok(result)
+
+
+@router.post(
+    "/password/reset/confirm", dependencies=[Depends(verify_public_or_session_csrf)]
+)
+async def confirm_password_reset(
+    payload: ResetPasswordConfirmRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    result = await request.app.state.auth_service.confirm_password_reset(
+        session,
+        reset_token=payload.reset_token,
+        new_password=payload.new_password,
+        new_password_confirm=payload.new_password_confirm,
+        now=datetime.now(timezone.utc),
+    )
+    await session.commit()
+    return json_ok(result)
 
 
 @router.post("/login", dependencies=[Depends(verify_public_csrf)])

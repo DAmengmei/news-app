@@ -267,6 +267,7 @@ function Invoke-E2E {
     $previousHttpsPort = $env:DEV_HTTPS_PORT
     $previousAdminEmail = $env:E2E_ADMIN_EMAIL
     $previousAdminPassword = $env:E2E_ADMIN_PASSWORD
+    $previousAllowTestMailbox = $env:ALLOW_TEST_MAILBOX
     $env:DEV_HTTPS_PORT = '18443'
     $e2eAdminEmail = Get-DotEnvValue -Key 'E2E_ADMIN_EMAIL' -DefaultValue $script:defaultE2EAdminEmail
     if (-not $e2eAdminEmail) { $e2eAdminEmail = $script:defaultE2EAdminEmail }
@@ -274,6 +275,7 @@ function Invoke-E2E {
     if (-not $e2eAdminPassword) { $e2eAdminPassword = $script:defaultE2EAdminPassword }
     $env:E2E_ADMIN_EMAIL = $e2eAdminEmail
     $env:E2E_ADMIN_PASSWORD = $e2eAdminPassword
+    $env:ALLOW_TEST_MAILBOX = '1'
     $compose = New-ComposeArgs -Project 'today-meridian-e2e'
     try {
         Invoke-Docker -Title 'Validate Compose configuration' -DockerArgs ($compose + @('config', '--quiet'))
@@ -305,6 +307,12 @@ function Invoke-E2E {
         }
         else {
             $env:E2E_ADMIN_PASSWORD = $previousAdminPassword
+        }
+        if ($null -eq $previousAllowTestMailbox) {
+            Remove-Item Env:ALLOW_TEST_MAILBOX -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:ALLOW_TEST_MAILBOX = $previousAllowTestMailbox
         }
     }
 }

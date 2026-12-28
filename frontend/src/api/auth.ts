@@ -55,6 +55,41 @@ export interface TotpConfirmResult {
   message: string
 }
 
+export type DeviceType = 'desktop_web' | 'mobile_web' | 'ios_pwa' | 'android_pwa'
+
+export interface RegisterStartPayload {
+  invite_code: string
+  email: string
+  accepted_terms: boolean
+}
+
+export interface RegisterStartResult {
+  message: string
+  expires_in_sec: number
+  resend_cooldown_sec: number
+}
+
+export interface RegisterVerifyResult {
+  register_ticket: string
+  expires_in_sec: number
+  email: string
+}
+
+export interface RegisterCompletePayload {
+  invite_code: string
+  register_ticket: string
+  password: string
+  password_confirm: string
+  device_name?: string
+  device_type?: DeviceType
+}
+
+export interface PasswordResetState {
+  valid: boolean
+  state: 'valid' | 'invalid' | 'used' | 'replaced' | 'expired'
+  expires_in_sec: number
+}
+
 export function fetchMe(): Promise<UserPublic> {
   return apiRequest<UserPublic>('/me')
 }
@@ -69,6 +104,68 @@ export function loginWithTotp(payload: TotpLoginPayload): Promise<LoginResult> {
 
 export function logout(): Promise<{ logged_out: boolean }> {
   return apiRequest<{ logged_out: boolean }>('/auth/logout', { method: 'POST', body: {} })
+}
+
+export function checkInvite(code: string): Promise<{ available: boolean }> {
+  return apiRequest<{ available: boolean }>(
+    `/auth/invites/${encodeURIComponent(code)}/check`,
+  )
+}
+
+export function registerStart(payload: RegisterStartPayload): Promise<RegisterStartResult> {
+  return apiRequest<RegisterStartResult>('/auth/register/start', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function registerVerify(
+  email: string,
+  otpCode: string,
+): Promise<RegisterVerifyResult> {
+  return apiRequest<RegisterVerifyResult>('/auth/register/verify', {
+    method: 'POST',
+    body: { email, otp_code: otpCode },
+  })
+}
+
+export function completeRegistration(
+  payload: RegisterCompletePayload,
+): Promise<LoginResult> {
+  return apiRequest<LoginResult>('/auth/register/complete', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function forgotPassword(email: string): Promise<{ message: string }> {
+  return apiRequest<{ message: string }>('/auth/password/forgot', {
+    method: 'POST',
+    body: { email },
+  })
+}
+
+export function verifyPasswordReset(token: string): Promise<PasswordResetState> {
+  const query = new URLSearchParams({ token }).toString()
+  return apiRequest<PasswordResetState>(`/auth/password/reset/verify?${query}`)
+}
+
+export function confirmPasswordReset(
+  resetToken: string,
+  newPassword: string,
+  newPasswordConfirm: string,
+): Promise<{ reset: boolean; message: string }> {
+  return apiRequest<{ reset: boolean; message: string }>(
+    '/auth/password/reset/confirm',
+    {
+      method: 'POST',
+      body: {
+        reset_token: resetToken,
+        new_password: newPassword,
+        new_password_confirm: newPasswordConfirm,
+      },
+    },
+  )
 }
 
 export function setupTotp(currentPassword: string): Promise<TotpSetupResult> {

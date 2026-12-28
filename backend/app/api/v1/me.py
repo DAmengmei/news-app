@@ -12,6 +12,7 @@ from app.api.deps import (
     get_current_auth,
     require_admin_setup,
     require_admin_verified_write,
+    require_session_csrf,
 )
 from app.db.models.user import UserPreference
 from app.db.session import get_session
@@ -22,6 +23,7 @@ from app.schemas.auth import (
 )
 from app.schemas.common import json_ok
 from app.schemas.me import user_public_data
+from app.schemas.preferences import PreferencesUpdateRequest
 from app.services.auth_service import AuthContext
 
 router = APIRouter(prefix="/me", tags=["me"])
@@ -34,6 +36,45 @@ async def get_me(
 ):
     preference = await session.get(UserPreference, int(auth.user.id))
     return json_ok(user_public_data(auth.user, preference))
+
+
+@router.get("/preferences")
+async def get_preferences(
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),
+    session: AsyncSession = Depends(get_session),
+):
+    data = await request.app.state.preferences_service.get_payload(
+        session, int(auth.user.id)
+    )
+    return json_ok(data)
+
+
+@router.put("/preferences")
+async def update_preferences(
+    payload: PreferencesUpdateRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_session_csrf),
+    session: AsyncSession = Depends(get_session),
+):
+    data = await request.app.state.preferences_service.update(
+        session, auth.user, payload
+    )
+    await session.commit()
+    return json_ok(data)
+
+
+@router.post("/onboarding/complete")
+async def complete_onboarding(
+    request: Request,
+    auth: AuthContext = Depends(require_session_csrf),
+    session: AsyncSession = Depends(get_session),
+):
+    data = await request.app.state.preferences_service.complete_onboarding(
+        session, auth.user
+    )
+    await session.commit()
+    return json_ok(data)
 
 
 @router.post("/totp/setup")

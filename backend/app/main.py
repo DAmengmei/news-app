@@ -15,13 +15,18 @@ from app.api.v1.admin import router as admin_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.health import router as health_router
 from app.api.v1.me import router as me_router
+from app.api.v1.meta import router as meta_router
+from app.api.v1.test_mailbox import router as test_mailbox_router
 from app.config import Settings, get_settings
 from app.db.session import Database
 from app.logging_setup import configure_logging
 from app.schemas.common import ApiError, error_payload
 from app.security.rate_limit import RateLimiter
 from app.services.auth_service import AuthService
+from app.services.invite_service import InviteService
 from app.services.mail_service import MailService
+from app.services.preferences_service import PreferencesService
+from app.services.verification_service import VerificationService
 
 logger = logging.getLogger("jw.api")
 
@@ -58,15 +63,29 @@ def create_app(
     )
     application.state.settings = settings
     application.state.db = db
-    application.state.auth_service = AuthService(settings=settings)
     application.state.rate_limiter = RateLimiter(
         max_account_failures=settings.login_rate_limit_attempts,
         max_ip_failures=settings.login_ip_rate_limit_attempts,
         window_seconds=settings.login_rate_limit_window_seconds,
     )
-    application.state.mail_service = MailService(
+    mail_service = MailService(
         settings=settings, session_factory=db.session_factory
     )
+    application.state.mail_service = mail_service
+    invite_service = InviteService(settings=settings)
+    application.state.invite_service = invite_service
+    verification_service = VerificationService(
+        settings=settings,
+        mail_service=mail_service,
+        invite_service=invite_service,
+    )
+    application.state.verification_service = verification_service
+    application.state.auth_service = AuthService(
+        settings=settings,
+        invite_service=invite_service,
+        verification_service=verification_service,
+    )
+    application.state.preferences_service = PreferencesService()
 
     @application.exception_handler(ApiError)
     async def _api_error_handler(_request: Request, exc: ApiError) -> JSONResponse:
@@ -122,7 +141,14 @@ def create_app(
     application.include_router(auth_router, prefix="/api/v1")
     application.include_router(me_router, prefix="/api/v1")
     application.include_router(admin_router, prefix="/api/v1")
+    application.include_router(meta_router, prefix="/api/v1")
     application.include_router(health_router, prefix="/api/v1")
+    if (
+        settings.allow_test_mailbox
+        and settings.app_env != "production"
+        and settings.mail_mode == "capture"
+    ):
+        application.include_router(test_mailbox_router, prefix="/api/v1")
     return application
 
 

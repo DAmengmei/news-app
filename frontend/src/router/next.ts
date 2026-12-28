@@ -2,7 +2,14 @@
  * 仅返回站内回跳路径。拒绝外站 URL、协议相对地址、反斜杠变体以及
  * 认证流程自身页面，避免登录后跳到站外或形成回环。
  */
-const BLOCKED_PATHS = ['/login', '/welcome', '/totp-setup']
+const BLOCKED_PATHS = [
+  '/login',
+  '/welcome',
+  '/totp-setup',
+  '/register',
+  '/forgot-password',
+  '/reset-password',
+]
 
 export function safeNextPath(value: unknown): string {
   const raw = Array.isArray(value) ? value[0] : value

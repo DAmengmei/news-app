@@ -27,6 +27,9 @@ describe('safeNextPath', () => {
     expect(safeNextPath('/login?next=/today')).toBe('/today')
     expect(safeNextPath('/welcome')).toBe('/today')
     expect(safeNextPath('/totp-setup')).toBe('/today')
+    expect(safeNextPath('/register')).toBe('/today')
+    expect(safeNextPath('/forgot-password')).toBe('/today')
+    expect(safeNextPath('/reset-password?token=secret')).toBe('/today')
     expect(safeNextPath('/login-extra')).toBe('/login-extra')
   })
 

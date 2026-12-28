@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
+import type { UserPublic } from '../../api/auth'
 import { ApiError } from '../../api/client'
 import { safeNextPath } from '../../router/next'
 import { useAuthStore } from '../../stores/auth'
@@ -33,6 +34,17 @@ function deviceType(): 'desktop_web' | 'mobile_web' {
   return window.innerWidth <= 740 ? 'mobile_web' : 'desktop_web'
 }
 
+async function goAfterLogin(user: UserPublic | null | undefined): Promise<void> {
+  if (user?.role === 'member' && user.onboarding_completed === false) {
+    await router.replace({
+      name: 'register',
+      query: { next: safeNextPath(route.query.next) },
+    })
+    return
+  }
+  await router.replace(safeNextPath(route.query.next))
+}
+
 async function submitPassword(): Promise<void> {
   if (busy.value) {
     return
@@ -58,7 +70,7 @@ async function submitPassword(): Promise<void> {
       await router.replace('/totp-setup')
       return
     }
-    await router.replace(safeNextPath(route.query.next))
+    await goAfterLogin(result.user)
   } catch (error) {
     errorMessage.value = errorText(error)
   } finally {
@@ -85,7 +97,7 @@ async function submitTotp(): Promise<void> {
       step.value = 'password'
       return
     }
-    await router.replace(safeNextPath(route.query.next))
+    await goAfterLogin(result.user)
   } catch (error) {
     errorMessage.value = errorText(error)
   } finally {
@@ -140,6 +152,11 @@ function backToPassword(): void {
               required
             />
           </div>
+          <p class="login-forgot-link">
+            <RouterLink class="jw-inline-link" to="/forgot-password">
+              忘记密码？
+            </RouterLink>
+          </p>
 
           <label class="jw-checkbox-row">
             <input v-model="keepLoggedIn" type="checkbox" />
@@ -183,7 +200,10 @@ function backToPassword(): void {
         <hr class="jw-divider" />
 
         <p class="jw-hint">
-          还没有账号？受邀注册与找回密码将在后续任务开放。
+          还没有账号？
+          <RouterLink class="jw-inline-link" to="/register">
+            使用邀请码注册
+          </RouterLink>
         </p>
         <p class="jw-hint">
           <RouterLink class="jw-inline-link" to="/welcome">返回欢迎页</RouterLink>
@@ -265,5 +285,11 @@ function backToPassword(): void {
 .login-step-title {
   margin: 6px 0 0;
   font-size: clamp(1.35rem, 4vw, 1.75rem);
+}
+
+.login-forgot-link {
+  margin: 8px 0 0;
+  text-align: right;
+  font-size: 0.86rem;
 }
 </style>

@@ -137,3 +137,28 @@ async def verify_public_csrf(request: Request) -> None:
         settings, cookie_value=cookie_value, csrf_token=header_value
     ):
         raise ApiError("CSRF_INVALID", "CSRF 令牌无效", status_code=403)
+
+
+async def verify_public_or_session_csrf(
+    request: Request, session: AsyncSession = Depends(get_session)
+) -> None:
+    """找回/重置密码等公开流程：接受匿名令牌，也接受已登录会话的令牌。"""
+    settings = request.app.state.settings
+    header_value = _csrf_header(request)
+    if not header_value:
+        raise ApiError("CSRF_MISSING", "缺少 CSRF 令牌", status_code=403)
+    cookie_value = request.cookies.get(settings.anon_csrf_cookie_name)
+    if verify_anonymous_csrf(
+        settings, cookie_value=cookie_value, csrf_token=header_value
+    ):
+        return
+    raw_session = request.cookies.get(settings.session_cookie_name)
+    if raw_session:
+        auth = await request.app.state.auth_service.get_auth_context(
+            session, raw_session
+        )
+        if auth is not None and constant_time_equals(
+            hash_token(header_value), auth.session.csrf_token_hash
+        ):
+            return
+    raise ApiError("CSRF_INVALID", "CSRF 令牌无效", status_code=403)

@@ -6,6 +6,9 @@ services:
     build:
       context: ./backend
       target: dev
+    environment:
+      # Test-only capture mailbox endpoint. Default off; only the isolated E2E run enables it.
+      ALLOW_TEST_MAILBOX: "${ALLOW_TEST_MAILBOX:-0}"
 
   worker:
     build:

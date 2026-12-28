@@ -81,21 +81,20 @@ onMounted(() => {
 
       <div class="jw-actions-row">
         <RouterLink class="jw-btn jw-btn-primary" to="/login">成员登录</RouterLink>
-        <button
-          type="button"
-          class="jw-btn jw-btn-ghost"
-          disabled
-          aria-disabled="true"
-          title="受邀注册将在 M2-02 开放"
-        >
-          邀请注册（暂未开放）
-        </button>
+        <RouterLink class="jw-btn jw-btn-ghost" to="/register">
+          输入邀请码注册
+        </RouterLink>
       </div>
 
       <hr class="jw-divider" />
 
       <p class="jw-hint welcome-note">
-        小圈层私密简报：阅读记录与偏好只属于你。当前为页面框架阶段，注册与新闻阅读将在后续任务开放。
+        小圈层私密简报：阅读记录与偏好只属于你。受邀注册、登录、管理员邀请与找回密码现已开放；简报正文、搜索、关注与推送将在后续任务开放。
+      </p>
+      <p class="jw-hint">
+        <RouterLink class="jw-inline-link" to="/forgot-password">
+          忘记密码？
+        </RouterLink>
       </p>
     </section>
   </main>

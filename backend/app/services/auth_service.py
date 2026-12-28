@@ -5,9 +5,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 
 import pyotp
 from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models.user import User, UserDevice, UserSession
@@ -21,9 +23,11 @@ from app.security.csrf import (
     verify_challenge_token,
 )
 from app.security.passwords import (
+    PasswordPolicyError,
     get_dummy_password_hash,
     hash_password,
     needs_rehash,
+    validate_password,
     verify_password,
 )
 from app.security.rate_limit import RateLimiter
@@ -34,6 +38,11 @@ from app.security.totp import (
     match_recovery_code,
     recovery_code_hash,
 )
+from app.services.preferences_service import default_preference
+
+if TYPE_CHECKING:
+    from app.services.invite_service import InviteService
+    from app.services.verification_service import VerificationService
 
 UTC = timezone.utc
 INVALID_CREDENTIALS_MESSAGE = "登录信息不正确，请重试或找回密码"
@@ -97,9 +106,18 @@ class AuthContext:
 
 
 class AuthService:
-    def __init__(self, *, settings, clock=utcnow) -> None:
+    def __init__(
+        self,
+        *,
+        settings,
+        clock=utcnow,
+        invite_service: "InviteService | None" = None,
+        verification_service: "VerificationService | None" = None,
+    ) -> None:
         self.settings = settings
         self.clock = clock
+        self.invite_service = invite_service
+        self.verification_service = verification_service
 
     # ── 会话 ───────────────────────────────────────────────────────────
     async def create_session_bundle(
@@ -228,6 +246,141 @@ class AuthService:
     ) -> None:
         auth.session.revoked_at = (now or self.clock()).astimezone(UTC)
         await session.flush()
+
+    # ── 受邀注册与找回密码 ─────────────────────────────────────────────
+    async def complete_registration(
+        self,
+        session: AsyncSession,
+        *,
+        invite_code: str,
+        register_ticket: str,
+        password: str,
+        password_confirm: str,
+        device_name: str | None,
+        device_type: str,
+        user_agent: str | None,
+        ip_prefix_value: str | None,
+        now: datetime | None = None,
+    ) -> SessionBundle:
+        if self.verification_service is None or self.invite_service is None:
+            raise RuntimeError("registration_services_not_configured")
+        moment = (now or self.clock()).astimezone(UTC)
+        if password != password_confirm:
+            raise ApiError(
+                "PASSWORD_MISMATCH", "两次输入的密码不一致", status_code=400
+            )
+        ticket = await self.verification_service.require_valid_register_ticket(
+            session, register_ticket, now=moment
+        )
+        email = ticket.target_email
+        try:
+            validate_password(password, email)
+        except PasswordPolicyError as exc:
+            raise ApiError(exc.code, exc.message, status_code=400) from None
+
+        # 条件插入避免重复邮箱导致的整事务异常；与邀请条件消费共同保证失败不消耗邀请。
+        user_id = await session.scalar(
+            pg_insert(User)
+            .values(
+                email=email,
+                email_verified_at=moment,
+                password_hash=hash_password(password),
+                role="member",
+                status="active",
+                onboarding_completed=False,
+                created_at=moment,
+                updated_at=moment,
+            )
+            .on_conflict_do_nothing(index_elements=[User.email])
+            .returning(User.id)
+        )
+        if user_id is None:
+            raise ApiError(
+                "EMAIL_ALREADY_REGISTERED",
+                "该邮箱暂时无法完成注册，请返回登录或使用找回密码",
+                status_code=409,
+            )
+        user = await session.get(User, int(user_id))
+        if user is None:
+            raise ApiError("REGISTER_FAILED", "注册未完成，请稍后重试", status_code=500)
+        session.add(default_preference(int(user.id)))
+        redeemed = await self.invite_service.redeem(
+            session, invite_code, user_id=int(user.id), now=moment
+        )
+        if not redeemed:
+            raise ApiError(
+                "INVITE_ALREADY_USED",
+                "邀请码已被使用或已失效",
+                status_code=409,
+            )
+        await self.verification_service.consume_register_ticket(
+            session, ticket, now=moment
+        )
+        return await self.create_session_bundle(
+            session,
+            user,
+            keep_logged_in=False,
+            device_name=device_name,
+            device_type=device_type,
+            user_agent=user_agent,
+            ip_prefix_value=ip_prefix_value,
+            now=moment,
+        )
+
+    async def confirm_password_reset(
+        self,
+        session: AsyncSession,
+        *,
+        reset_token: str,
+        new_password: str,
+        new_password_confirm: str,
+        now: datetime | None = None,
+    ) -> dict:
+        if self.verification_service is None:
+            raise RuntimeError("verification_service_not_configured")
+        moment = (now or self.clock()).astimezone(UTC)
+        if new_password != new_password_confirm:
+            raise ApiError(
+                "PASSWORD_MISMATCH", "两次输入的密码不一致", status_code=400
+            )
+        token_row, user = await self.verification_service.require_valid_password_reset_token(
+            session, token=reset_token, now=moment
+        )
+        try:
+            validate_password(new_password, user.email)
+        except PasswordPolicyError as exc:
+            raise ApiError(exc.code, exc.message, status_code=400) from None
+        await self.verification_service.consume_password_reset_token(
+            session, token_row, now=moment
+        )
+        user.password_hash = hash_password(new_password)
+        await session.execute(
+            update(UserSession)
+            .where(
+                UserSession.user_id == int(user.id),
+                UserSession.revoked_at.is_(None),
+            )
+            .values(revoked_at=moment)
+        )
+        await session.execute(
+            update(UserDevice)
+            .where(UserDevice.user_id == int(user.id))
+            .values(
+                push_enabled=False,
+                push_endpoint=None,
+                push_p256dh=None,
+                push_auth=None,
+                is_primary_push=False,
+            )
+        )
+        await session.flush()
+        await self.verification_service.send_password_changed_notice(
+            email=user.email, now=moment
+        )
+        return {
+            "reset": True,
+            "message": "密码已重置，请使用新密码重新登录",
+        }
 
     # ── 登录 ───────────────────────────────────────────────────────────
     async def authenticate(

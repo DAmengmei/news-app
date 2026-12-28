@@ -1,42 +1,11 @@
-import { createHmac } from 'node:crypto'
-
 import { expect, test, type Page } from '@playwright/test'
 
-// 仅隔离 E2E 栈使用的合成管理员；由 scripts/verify.ps1 通过受限初始化命令创建。
-const ADMIN_EMAIL = process.env.E2E_ADMIN_EMAIL ?? 'e2e.admin@example.test'
-const ADMIN_PASSWORD =
-  process.env.E2E_ADMIN_PASSWORD ?? 'Meridian-Setup-Only-2026!xQ'
-
-function base32ToBuffer(secret: string): Buffer {
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
-  const normalized = secret.toUpperCase().replace(/=+$/, '').replace(/\s+/g, '')
-  let bits = ''
-  for (const character of normalized) {
-    const index = alphabet.indexOf(character)
-    if (index < 0) {
-      throw new Error(`invalid base32 character: ${character}`)
-    }
-    bits += index.toString(2).padStart(5, '0')
-  }
-  const bytes: number[] = []
-  for (let offset = 0; offset + 8 <= bits.length; offset += 8) {
-    bytes.push(Number.parseInt(bits.slice(offset, offset + 8), 2))
-  }
-  return Buffer.from(bytes)
-}
-
-function totpCode(secret: string, atMs: number = Date.now()): string {
-  const counter = Math.floor(atMs / 1000 / 30)
-  const message = Buffer.alloc(8)
-  message.writeUInt32BE(Math.floor(counter / 0x100000000), 0)
-  message.writeUInt32BE(counter >>> 0, 4)
-  const digest = createHmac('sha1', base32ToBuffer(secret))
-    .update(message)
-    .digest()
-  const offset = digest[digest.length - 1] & 0x0f
-  const binary = digest.readUInt32BE(offset) & 0x7fffffff
-  return String(binary % 1_000_000).padStart(6, '0')
-}
+import {
+  ADMIN_EMAIL,
+  ADMIN_PASSWORD,
+  totpCode,
+  writeAdminTotpSecret,
+} from './helpers/totp'
 
 async function submitPassword(
   page: Page,
@@ -127,6 +96,7 @@ test('管理员首次登录完成 TOTP 绑定、恢复码单次使用并进入�
   await expect(codeLocator).toHaveCount(8)
   const recoveryCodes = (await codeLocator.allInnerTexts()).map((code) => code.trim())
   expect(new Set(recoveryCodes).size).toBe(8)
+  writeAdminTotpSecret(secret)
 
   const relogin = page.getByRole('button', { name: '重新登录', exact: true })
   await expect(relogin).toBeDisabled()

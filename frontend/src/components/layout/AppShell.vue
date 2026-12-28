@@ -71,6 +71,14 @@ async function signOut(): Promise<void> {
             <span class="nav-soon">待开放</span>
           </button>
         </template>
+        <RouterLink
+          v-if="auth.isAdmin && auth.totpEnabled"
+          class="nav-item admin-entry"
+          to="/admin/invites"
+        >
+          <span class="nav-glyph" aria-hidden="true">邀</span>
+          <span>邀请管理</span>
+        </RouterLink>
       </nav>
 
       <div class="sidebar-footer">

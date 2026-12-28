@@ -2,6 +2,7 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 
 import {
+  completeRegistration as apiCompleteRegistration,
   confirmTotp as apiConfirmTotp,
   fetchMe,
   login as apiLogin,
@@ -10,6 +11,7 @@ import {
   setupTotp as apiSetupTotp,
   type LoginPayload,
   type LoginResult,
+  type RegisterCompletePayload,
   type TotpConfirmResult,
   type TotpSetupResult,
   type UserPublic,
@@ -114,6 +116,35 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  async function completeRegistration(
+    payload: RegisterCompletePayload,
+  ): Promise<LoginResult> {
+    loading.value = true
+    try {
+      const result = await apiCompleteRegistration(payload)
+      applyCsrfToken(result.csrf_token)
+      user.value = result.user ?? null
+      challengeToken.value = null
+      pendingDevice.value = {}
+      return result
+    } finally {
+      loading.value = false
+    }
+  }
+
+  function applyUser(value: UserPublic | null): void {
+    user.value = value
+  }
+
+  function clearLocalSession(): void {
+    user.value = null
+    challengeToken.value = null
+    pendingDevice.value = {}
+    csrfToken.value = null
+    setCsrfToken(null)
+    initialized.value = false
+  }
+
   async function setupTotp(currentPassword: string): Promise<TotpSetupResult> {
     return apiSetupTotp(currentPassword)
   }
@@ -155,6 +186,9 @@ export const useAuthStore = defineStore('auth', () => {
     bootstrap,
     login,
     verifyTotp,
+    completeRegistration,
+    applyUser,
+    clearLocalSession,
     setupTotp,
     confirmTotp,
     logout,

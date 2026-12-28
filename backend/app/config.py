@@ -66,6 +66,22 @@ class Settings(BaseSettings):
     login_ip_rate_limit_attempts: int = Field(default=20, ge=1, le=1000)
     totp_challenge_ttl_seconds: int = Field(default=300, ge=30, le=1800)
 
+    # M2-02 受邀注册、登录恢复与找回密码。
+    invite_expire_hours: int = Field(default=48, ge=1, le=720)
+    registration_otp_ttl_seconds: int = Field(default=600, ge=60, le=3600)
+    registration_otp_resend_cooldown_seconds: int = Field(default=60, ge=1, le=3600)
+    registration_otp_max_attempts: int = Field(default=5, ge=1, le=20)
+    register_ticket_ttl_seconds: int = Field(default=900, ge=60, le=3600)
+    password_reset_token_ttl_seconds: int = Field(default=900, ge=60, le=3600)
+    registration_start_email_limit: int = Field(default=10, ge=1, le=1000)
+    registration_start_ip_limit: int = Field(default=30, ge=1, le=1000)
+    registration_start_window_seconds: int = Field(default=900, ge=60, le=86400)
+    password_reset_email_limit: int = Field(default=3, ge=1, le=1000)
+    password_reset_ip_limit: int = Field(default=10, ge=1, le=1000)
+    password_reset_window_seconds: int = Field(default=900, ge=60, le=86400)
+    # 仅本地测试/E2E：启用只读 capture 收件箱端点；生产环境永远不启用。
+    allow_test_mailbox: bool = False
+
 
 @lru_cache
 def get_settings() -> Settings:
