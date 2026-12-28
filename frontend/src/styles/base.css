@@ -1,0 +1,251 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  min-height: 100%;
+  margin: 0;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  background: var(--jw-canvas);
+  color: var(--jw-ink);
+  font-family: var(--jw-font-sans);
+  font-size: 16px;
+  line-height: 1.7;
+  text-rendering: optimizeLegibility;
+}
+
+a {
+  color: var(--jw-brand);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+:focus-visible {
+  outline: 3px solid var(--jw-focus);
+  outline-offset: 3px;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin-top: 0;
+}
+
+h1,
+h2,
+h3 {
+  color: var(--jw-ink-strong);
+  line-height: 1.25;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.jw-page {
+  min-height: 100vh;
+  padding: 32px 20px;
+  display: grid;
+  place-items: center;
+  background:
+    radial-gradient(circle at 12% 10%, var(--jw-brand-soft), transparent 42%),
+    radial-gradient(circle at 88% 88%, var(--jw-accent-soft), transparent 46%),
+    var(--jw-canvas);
+}
+
+.jw-card {
+  background: var(--jw-paper);
+  border: 1px solid var(--jw-line);
+  border-radius: var(--jw-radius-lg);
+  box-shadow: var(--jw-shadow);
+}
+
+.jw-auth-card {
+  width: min(100%, 520px);
+  padding: clamp(26px, 5vw, 44px);
+}
+
+.jw-brand-eyebrow {
+  margin: 0 0 10px;
+  color: var(--jw-brand);
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.2em;
+}
+
+.jw-brand-title {
+  margin: 0;
+  font-family: var(--jw-font-serif);
+  font-size: clamp(2rem, 6vw, 3rem);
+  letter-spacing: 0.06em;
+}
+
+.jw-muted {
+  color: var(--jw-muted);
+}
+
+.jw-btn {
+  min-height: var(--jw-touch);
+  min-width: var(--jw-touch);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 20px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-weight: 700;
+  text-decoration: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.jw-btn:hover {
+  text-decoration: none;
+}
+
+.jw-btn-primary {
+  background: var(--jw-brand);
+  border-color: var(--jw-brand);
+  color: #fff;
+}
+
+.jw-btn-primary:hover {
+  background: var(--jw-brand-deep);
+  border-color: var(--jw-brand-deep);
+}
+
+.jw-btn-ghost {
+  background: transparent;
+  border-color: var(--jw-line);
+  color: var(--jw-ink-strong);
+}
+
+.jw-btn-ghost:hover {
+  border-color: var(--jw-brand);
+  background: var(--jw-brand-soft);
+}
+
+.jw-btn-block {
+  width: 100%;
+}
+
+.jw-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 18px;
+}
+
+.jw-field label {
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--jw-ink-strong);
+}
+
+.jw-input {
+  width: 100%;
+  min-height: var(--jw-touch);
+  padding: 10px 13px;
+  border: 1px solid var(--jw-line);
+  border-radius: var(--jw-radius-sm);
+  background: var(--jw-paper-muted);
+  color: var(--jw-ink-strong);
+}
+
+.jw-input::placeholder {
+  color: var(--jw-muted);
+}
+
+.jw-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--jw-touch);
+  margin-top: 8px;
+  color: var(--jw-ink);
+}
+
+.jw-checkbox-row input {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--jw-brand);
+}
+
+.jw-error {
+  margin: 16px 0 0;
+  padding: 10px 13px;
+  border-left: 3px solid var(--jw-danger);
+  border-radius: 8px;
+  background: rgba(179, 60, 42, 0.08);
+  color: var(--jw-danger);
+  font-size: 0.92rem;
+}
+
+.jw-hint {
+  margin-top: 12px;
+  color: var(--jw-muted);
+  font-size: 0.86rem;
+  line-height: 1.7;
+}
+
+.jw-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.jw-mono {
+  font-family: var(--jw-font-mono);
+  letter-spacing: 0.04em;
+}
+
+.jw-inline-link {
+  font-weight: 700;
+}
+
+.jw-divider {
+  height: 1px;
+  margin: 22px 0;
+  background: var(--jw-line);
+  border: 0;
+}

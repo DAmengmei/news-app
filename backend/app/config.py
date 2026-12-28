@@ -52,6 +52,20 @@ class Settings(BaseSettings):
     budget_warn_cny: Decimal = Decimal("120")
     budget_cap_cny: Decimal = Decimal("150")
 
+    # M2 账号与安全（默认开发/测试回退密钥，生产环境必须显式配置）。
+    session_secret: str = ""
+    totp_encryption_key: str = ""
+    password_blocklist_path: str = ""
+    session_cookie_name: str = "jw_sid"
+    anon_csrf_cookie_name: str = "jw_csrf_anon"
+    session_keep_days: int = Field(default=30, ge=1, le=30)
+    session_short_hours: int = Field(default=12, ge=1, le=72)
+    anon_csrf_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
+    login_rate_limit_attempts: int = Field(default=5, ge=1, le=100)
+    login_rate_limit_window_seconds: int = Field(default=900, ge=1, le=86400)
+    login_ip_rate_limit_attempts: int = Field(default=20, ge=1, le=1000)
+    totp_challenge_ttl_seconds: int = Field(default=300, ge=30, le=1800)
+
 
 @lru_cache
 def get_settings() -> Settings:

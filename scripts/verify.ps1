@@ -11,6 +11,9 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 Set-Location -LiteralPath $repoRoot
 $script:composeBaseFiles = @('-f', 'docker-compose.yml', '-f', 'docker-compose.dev.yml')
+$script:defaultE2EAdminEmail = 'e2e.admin@example.test'
+# Synthetic password for the isolated E2E stack only; never a real credential.
+$script:defaultE2EAdminPassword = 'Meridian-Setup-Only-2026!xQ'
 
 function Write-Step {
     param([string]$Message)
@@ -33,7 +36,10 @@ function Invoke-Docker {
     & docker @DockerArgs
     $code = $LASTEXITCODE
     if ($code -ne 0) {
-        throw "docker command failed (exit $code): docker $($DockerArgs -join ' ')"
+        $safeArgs = @($DockerArgs | ForEach-Object {
+            [regex]::Replace([string]$_, '(?i)(JW_BOOTSTRAP_ADMIN_PASSWORD=)[^\s]+', '$1***')
+        })
+        throw "docker command failed (exit $code): docker $($safeArgs -join ' ')"
     }
 }
 
@@ -259,7 +265,15 @@ function Invoke-Frontend {
 
 function Invoke-E2E {
     $previousHttpsPort = $env:DEV_HTTPS_PORT
+    $previousAdminEmail = $env:E2E_ADMIN_EMAIL
+    $previousAdminPassword = $env:E2E_ADMIN_PASSWORD
     $env:DEV_HTTPS_PORT = '18443'
+    $e2eAdminEmail = Get-DotEnvValue -Key 'E2E_ADMIN_EMAIL' -DefaultValue $script:defaultE2EAdminEmail
+    if (-not $e2eAdminEmail) { $e2eAdminEmail = $script:defaultE2EAdminEmail }
+    $e2eAdminPassword = Get-DotEnvValue -Key 'E2E_ADMIN_PASSWORD' -DefaultValue $script:defaultE2EAdminPassword
+    if (-not $e2eAdminPassword) { $e2eAdminPassword = $script:defaultE2EAdminPassword }
+    $env:E2E_ADMIN_EMAIL = $e2eAdminEmail
+    $env:E2E_ADMIN_PASSWORD = $e2eAdminPassword
     $compose = New-ComposeArgs -Project 'today-meridian-e2e'
     try {
         Invoke-Docker -Title 'Validate Compose configuration' -DockerArgs ($compose + @('config', '--quiet'))
@@ -267,6 +281,7 @@ function Invoke-E2E {
         Invoke-Docker -Title 'Build Playwright e2e image' -DockerArgs ($compose + @('--profile', 'tools', 'build', 'e2e'))
         Invoke-Docker -Title 'Start isolated PostgreSQL' -DockerArgs ($compose + @('up', '-d', '--wait', 'postgres'))
         Invoke-Docker -Title 'Run migrations on the isolated database' -DockerArgs ($compose + @('run', '--rm', '--no-deps', 'api', 'alembic', 'upgrade', 'head'))
+        Invoke-Docker -Title 'Create the first administrator for e2e (synthetic test account)' -DockerArgs ($compose + @('run', '--rm', '--no-deps', '-e', "JW_BOOTSTRAP_ADMIN_PASSWORD=$e2eAdminPassword", 'api', 'python', '-m', 'app.cli.bootstrap_admin', '--email', $e2eAdminEmail))
         Invoke-Docker -Title 'Start isolated API, Worker and gateway' -DockerArgs ($compose + @('up', '-d', '--wait', 'api', 'worker', 'caddy'))
         Invoke-Docker -Title 'Run Playwright end-to-end tests' -DockerArgs ($compose + @('--profile', 'tools', 'run', '--rm', '--no-deps', 'e2e'))
         Write-Host '  E2E SUITE PASSED.'
@@ -278,6 +293,18 @@ function Invoke-E2E {
         }
         else {
             $env:DEV_HTTPS_PORT = $previousHttpsPort
+        }
+        if ($null -eq $previousAdminEmail) {
+            Remove-Item Env:E2E_ADMIN_EMAIL -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:E2E_ADMIN_EMAIL = $previousAdminEmail
+        }
+        if ($null -eq $previousAdminPassword) {
+            Remove-Item Env:E2E_ADMIN_PASSWORD -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:E2E_ADMIN_PASSWORD = $previousAdminPassword
         }
     }
 }

@@ -40,13 +40,15 @@ test('启动页经同源网关加载并确认后端就绪', async ({ page, baseU
   expect(headers['strict-transport-security']).toContain('max-age=31536000')
 })
 
-test('SPA 回退：直接访问站内路径返回应用页面', async ({ page }) => {
+test('SPA 回退：直接访问受保护的今日页会跳转到登录页', async ({ page }) => {
   const response = await page.goto('/today')
   expect(response?.status()).toBe(200)
   await expect(
-    page.getByRole('heading', { level: 1, name: '今日经纬' }),
+    page.getByRole('heading', { level: 1, name: '成员登录' }),
   ).toBeVisible()
-  await expect(page.getByRole('status')).toContainText('服务已就绪')
+  await expect(page).toHaveURL(/\/login\?next=(?:%2F|\/)today$/)
+  await expect(page.getByLabel('邮箱', { exact: true })).toBeVisible()
+  await expect(page.getByLabel('密码', { exact: true })).toBeVisible()
 })
 
 test.describe('移动端视口', () => {

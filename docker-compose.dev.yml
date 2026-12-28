@@ -43,6 +43,9 @@ services:
       target: e2e
     environment:
       E2E_BASE_URL: https://caddy
+      # 仅隔离 E2E 栈使用的合成管理员；密码不是真实凭据，绝不能用于任何部署。
+      E2E_ADMIN_EMAIL: "${E2E_ADMIN_EMAIL:-e2e.admin@example.test}"
+      E2E_ADMIN_PASSWORD: "${E2E_ADMIN_PASSWORD:-Meridian-Setup-Only-2026!xQ}"
     depends_on:
       caddy:
         condition: service_healthy

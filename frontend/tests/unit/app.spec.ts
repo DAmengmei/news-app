@@ -1,7 +1,7 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { RouterLinkStub, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import App from '../../src/App.vue'
+import Welcome from '../../src/views/AuthViews/Welcome.vue'
 
 function readyResponse(): Response {
   return {
@@ -10,7 +10,19 @@ function readyResponse(): Response {
   } as unknown as Response
 }
 
-describe('App startup page', () => {
+function mountWelcome() {
+  return mount(Welcome, {
+    global: {
+      stubs: { RouterLink: RouterLinkStub },
+    },
+  })
+}
+
+function findRetry(wrapper: ReturnType<typeof mountWelcome>) {
+  return wrapper.findAll('button').find((button) => button.text() === '重新连接')
+}
+
+describe('Welcome page', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
   })
@@ -19,7 +31,7 @@ describe('App startup page', () => {
     const fetchMock = vi.fn().mockResolvedValue(readyResponse())
     vi.stubGlobal('fetch', fetchMock)
 
-    const wrapper = mount(App)
+    const wrapper = mountWelcome()
     expect(wrapper.get('h1').text()).toBe('今日经纬')
     expect(wrapper.get('[role="status"]').text()).toContain('正在确认服务状态')
 
@@ -31,7 +43,9 @@ describe('App startup page', () => {
     )
     expect(wrapper.get('[role="status"]').attributes('data-status')).toBe('ready')
     expect(wrapper.get('[role="status"]').text()).toContain('服务已就绪')
-    expect(wrapper.find('button').exists()).toBe(false)
+    expect(findRetry(wrapper)).toBeUndefined()
+    expect(wrapper.text()).toContain('邀请注册（暂未开放）')
+    expect(wrapper.findComponent(RouterLinkStub).props('to')).toBe('/login')
     wrapper.unmount()
   })
 
@@ -42,20 +56,20 @@ describe('App startup page', () => {
       .mockResolvedValueOnce(readyResponse())
     vi.stubGlobal('fetch', fetchMock)
 
-    const wrapper = mount(App)
+    const wrapper = mountWelcome()
     await flushPromises()
 
     expect(wrapper.get('[role="status"]').attributes('data-status')).toBe('unavailable')
     expect(wrapper.get('[role="status"]').text()).toContain('服务暂不可用')
-    const retry = wrapper.get('button')
-    expect(retry.text()).toBe('重新连接')
+    const retry = findRetry(wrapper)
+    expect(retry).toBeDefined()
 
-    await retry.trigger('click')
+    await retry!.trigger('click')
     await flushPromises()
 
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(wrapper.get('[role="status"]').attributes('data-status')).toBe('ready')
-    expect(wrapper.find('button').exists()).toBe(false)
+    expect(findRetry(wrapper)).toBeUndefined()
     wrapper.unmount()
   })
 })
